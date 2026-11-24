@@ -5,7 +5,7 @@
 .DESCRIPTION
     Repositories that track a source project carry VERSION as "{source}+{ex}":
 
-        source  newest source-repository tag, without the leading "v"
+        source  integrated source baseline, without the leading "v"
                 (CLIProxyAPI v8.0.76 -> 8.0.76)
         ex      this fork's own semantic version, e.g. 1.0.3
 
@@ -69,10 +69,12 @@ $semverPattern = '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'
 $composedPattern = '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\+(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'
 $defaultExVersion = '1.0.0'
 
-# Composed repositories follow an upstream source tag; standalone repositories
-# own their whole version. Generated/Constant point at the file a test guards.
+# Composed repositories follow an integrated upstream baseline; standalone
+# repositories own their whole version. Core's existing 8.0.77 baseline was
+# recorded on the fork, not by merging the upstream v8.0.77 tag. Keep that
+# baseline on its descendants until a newer upstream tag is actually merged.
 $definitions = @(
-    [ordered]@{ Name = 'CPA-Core-ex'; Kind = 'composed'; Source = 'origin/main'; Generated = 'cmd\server\version_generated.go'; Package = 'main' }
+    [ordered]@{ Name = 'CPA-Core-ex'; Kind = 'composed'; Source = 'origin/main'; Baseline = '8.0.77'; BaselineCommit = '231ce055'; Generated = 'cmd\server\version_generated.go'; Package = 'main' }
     [ordered]@{ Name = 'CPA-Manager-Plus-ex'; Kind = 'composed'; Source = 'origin/main'; Generated = 'apps\manager-server\internal\buildinfo\version_generated.go'; Package = 'buildinfo' }
     [ordered]@{ Name = 'CPA-OpenCode-ex'; Kind = 'composed'; Source = 'origin/main'; Generated = 'internal\plugin\version_generated.go'; Package = 'plugin' }
     [ordered]@{ Name = 'CPA-Usage-Keeper-ex'; Kind = 'composed'; Source = 'upstream/main'; Generated = 'internal\version\version_generated.go'; Package = 'version' }
@@ -104,14 +106,25 @@ function Read-Version([string]$Path, [string]$Name, [string]$Kind) {
     return $value
 }
 
-function Get-SourceVersion([string]$RepositoryPath, [string]$Name, [string]$SourceRef) {
-    $tag = (& git -C $RepositoryPath describe --tags --abbrev=0 $SourceRef 2>$null)
+function Get-SourceVersion([string]$RepositoryPath, $Definition) {
+    $name = $Definition.Name
+    $sourceRef = $Definition.Source
+    $integrated = (& git -C $RepositoryPath merge-base HEAD $sourceRef 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $integrated) {
+        throw "$name has no shared history with $sourceRef; fetch the source remote first"
+    }
+    $tag = (& git -C $RepositoryPath describe --tags --abbrev=0 $integrated 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $tag) {
-        throw "$Name has no source tag reachable from $SourceRef; fetch the source remote first"
+        throw "$name has no tag on the integrated source baseline with $sourceRef"
     }
     $version = $tag.Trim() -replace '^v', ''
     if ($version -notmatch $semverPattern) {
-        throw "$Name source tag '$($tag.Trim())' is not a semantic version"
+        throw "$name source tag '$($tag.Trim())' is not a semantic version"
+    }
+    if ($Definition.Baseline -and ([version]$version -lt [version]$Definition.Baseline)) {
+        & git -C $RepositoryPath merge-base --is-ancestor $Definition.BaselineCommit HEAD 2>$null
+        if ($LASTEXITCODE -eq 0) { return $Definition.Baseline }
+        if ($LASTEXITCODE -ne 1) { throw "$name could not check its recorded source baseline" }
     }
     return $version
 }
@@ -150,7 +163,7 @@ function Write-GeneratedVersion([string]$Path, [string]$Package, [string]$Compos
     )
     if ($Kind -eq 'composed') {
         $lines += @(
-            '// The part before "+" is the newest tag reachable from ' + $SourceRef + '; the'
+            '// The part before "+" is the integrated baseline from ' + $SourceRef + '; the'
             '// part after it is this fork''s own maintained version.'
         )
     }
@@ -205,7 +218,7 @@ foreach ($definition in $definitions) {
 
     $previousSource = ''
     if ($definition.Kind -eq 'composed') {
-        $source = Get-SourceVersion -RepositoryPath $repositoryPath -Name $definition.Name -SourceRef $definition.Source
+        $source = Get-SourceVersion -RepositoryPath $repositoryPath -Definition $definition
         if ($current -and $current -match $composedPattern) { $previousSource = $current.Split('+')[0] }
         $composed = "$source+$own"
     }
