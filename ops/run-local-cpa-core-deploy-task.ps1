@@ -6,6 +6,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $rootPath = [IO.Path]::GetFullPath($Root)
 $taskResultPath = Join-Path $rootPath 'ops\local-cpa-core-deploy-task-result.json'
+$requestPath = Join-Path $rootPath 'ops\local-cpa-core-deploy-task-request.json'
+$claimedPath = $requestPath + '.claimed'
+$requestId = $null
+$ownsClaim = $false
 $deployScript = Join-Path $rootPath 'ops\deploy-local-cpa-core.ps1'
 $stackDeployScript = Join-Path $rootPath 'ops\deploy-local-cpa-stack.ps1'
 $sourceRoot = Join-Path $rootPath 'CPA-Core-ex'
@@ -41,11 +45,26 @@ try {
         throw 'core_source_root_missing'
     }
 
-    $source = Get-ChildItem -LiteralPath $sourceRoot -Directory -Filter 'local-deploy-output-*' |
-        ForEach-Object { Join-Path $_.FullName 'cli-proxy-api.exe' } |
-        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
-        Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending |
-        Select-Object -First 1
+    $coreOnly = $false
+    if (Test-Path -LiteralPath $claimedPath) { throw 'unresolved_deploy_request' }
+    if (Test-Path -LiteralPath $requestPath -PathType Leaf) {
+        Move-Item -LiteralPath $requestPath -Destination $claimedPath
+        $ownsClaim = $true
+        $request = [IO.File]::ReadAllText($claimedPath) | ConvertFrom-Json
+        if ($request.id -notmatch '^[0-9a-f]{32}$' -or $request.mode -ne 'core-only' -or $request.sha256 -notmatch '^[0-9a-f]{64}$') {
+            throw 'invalid_core_only_request'
+        }
+        $requestId = $request.id
+        if (-not [IO.Path]::IsPathRooted($request.source)) { throw 'core_source_not_absolute' }
+        $source = [IO.Path]::GetFullPath($request.source)
+        $coreOnly = $true
+    } else {
+        $source = Get-ChildItem -LiteralPath $sourceRoot -Directory -Filter 'local-deploy-output-*' |
+            ForEach-Object { Join-Path $_.FullName 'cli-proxy-api.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending |
+            Select-Object -First 1
+    }
     if (-not $source) {
         throw 'core_source_binary_missing'
     }
@@ -54,6 +73,16 @@ try {
     $sourcePrefix = $sourceRoot.TrimEnd('\') + '\'
     if (-not $sourceFull.StartsWith($sourcePrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'core_source_outside_repository'
+    }
+    if ($coreOnly) {
+        $pinnedDir = Split-Path -Parent $sourceFull
+        if ((Split-Path -Parent $pinnedDir) -ne $sourceRoot -or (Split-Path -Leaf $pinnedDir) -notlike 'local-deploy-output-*' -or (Split-Path -Leaf $sourceFull) -ne 'cli-proxy-api.exe') {
+            throw 'invalid_pinned_core_path'
+        }
+        foreach ($path in $sourceRoot, $pinnedDir, $sourceFull) {
+            if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'pinned_core_path_is_reparse_point' }
+        }
+        if ((Get-FileHash -LiteralPath $sourceFull -Algorithm SHA256).Hash -ne $request.sha256) { throw 'pinned_core_hash_mismatch' }
     }
 
     # When a Manager build is staged next to the workspace, deploy both binaries in
@@ -70,7 +99,7 @@ try {
     $openCodeStaged = (Test-Path -LiteralPath $openCodeSource -PathType Leaf) -and
         (Test-Path -LiteralPath $liveOpenCode -PathType Leaf) -and
         ((Get-FileHash -LiteralPath $openCodeSource -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $liveOpenCode -Algorithm SHA256).Hash)
-    if ($managerStaged -or $keeperStaged -or $openCodeStaged) {
+    if (-not $coreOnly -and ($managerStaged -or $keeperStaged -or $openCodeStaged)) {
         if (-not (Test-Path -LiteralPath $stackDeployScript -PathType Leaf)) { throw 'stack_deploy_script_missing' }
         $managerFull = [IO.Path]::GetFullPath($managerSource)
         $panelArgument = @{}
@@ -103,15 +132,13 @@ try {
         exit 0
     }
 
-    & $deployScript -SourceBinary $sourceFull -Root $rootPath
-    $deployExit = $LASTEXITCODE
-    if ($deployExit -and $deployExit -ne 0) {
-        throw "core_deploy_exit_$deployExit"
-    }
+    $pinned = if ($coreOnly) { @{ ExpectedSHA256 = $request.sha256 } } else { @{} }
+    & $deployScript -SourceBinary $sourceFull -Root $rootPath @pinned
 
     Write-TaskResult ([ordered]@{
             success = $true
             mode = 'core-only'
+            requestId = $requestId
             source = $sourceFull
             startedAt = $startedAt.ToString('o')
             finishedAt = [DateTime]::UtcNow.ToString('o')
@@ -122,8 +149,11 @@ try {
     Write-TaskResult ([ordered]@{
             success = $false
             error = $_.Exception.Message
+            requestId = $requestId
             startedAt = $startedAt.ToString('o')
             finishedAt = [DateTime]::UtcNow.ToString('o')
         })
     exit 1
+} finally {
+    if ($ownsClaim) { Remove-Item -LiteralPath $claimedPath -ErrorAction Continue }
 }

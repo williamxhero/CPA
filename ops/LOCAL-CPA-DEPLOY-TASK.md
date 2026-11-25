@@ -8,7 +8,7 @@ Register it once from an elevated PowerShell in `D:\WILL\AGENT\CPA`:
 & .\ops\register-local-cpa-core-deploy-task.ps1
 ```
 
-The task is named `CPA-Local-Core-Deploy`, runs as the current interactive user with the highest available run level, and invokes `run-local-cpa-core-deploy-task.ps1`. The runner selects the newest `CPA-Core-ex\local-deploy-output-*\cli-proxy-api.exe` and delegates the actual replacement to `deploy-local-cpa-core.ps1`, which owns backup, service restart, health checks, and rollback.
+The task is named `CPA-Local-Core-Deploy`, runs as the current user with the highest available run level, and launches the runner hidden and non-interactively. The runner delegates replacement to `deploy-local-cpa-core.ps1`, which verifies the backup, restarts the services, checks readiness, and restores the old Core on deployment failure. The Windows scheduler owns the run independently of the caller or the CPA connection.
 
 After registration, Codex can trigger and wait for a deployment without its own process being elevated:
 
@@ -16,13 +16,19 @@ After registration, Codex can trigger and wait for a deployment without its own 
 & .\ops\invoke-local-cpa-core-deploy-task.ps1
 ```
 
-The wrapper result is written to `ops\local-cpa-core-deploy-task-result.json`; the underlying deployment receipt remains under `ops\local-core-redeploy-20261107\deploy-result.json`.
+For a Core-only release, pin the reviewed binary and its SHA-256 rather than selecting the newest build. The binary must be a regular file at `CPA-Core-ex\local-deploy-output-*\cli-proxy-api.exe`. This path ignores unrelated staged Manager, panel, Keeper, and plugin artifacts.
+
+```powershell
+& .\ops\invoke-local-cpa-core-deploy-task.ps1 -CoreBinary $reviewedCore -ExpectedSHA256 $reviewedSHA256 -QueueOnly
+```
+
+The wrapper result is written to `ops\local-cpa-core-deploy-task-result.json`; match `requestId`, `mode` and `source` with the queued request. The underlying deployment receipt, including a rollback result on failure, remains under `ops\local-core-redeploy-20261107\deploy-result.json`. After an interrupted trigger or wait, read the scheduler state and receipts before retrying. An orphaned `.claimed` request blocks another run until its outcome has been checked. The task does not resume Pi or Codex conversations.
 
 ## Full-stack mode
 
-When `local-deploy-artifacts\manager\` holds a freshly built `cpa-manager-plus.exe` or `management.html`, or `local-deploy-artifacts\keeper\` holds a newer `cpa-usage-keeper.exe`, the runner switches to full-stack mode and calls `deploy-local-cpa-stack.ps1` instead. That script stops Manager → Usage Keeper → Core, replaces only the artifacts whose hash differs (Core, Manager, live panel, Usage Keeper), then starts them in the reverse order and health-checks 8317 / 8318 / 18317. A failed health check restores every replaced binary from the backup.
+Without a pinned Core request the runner still selects the newest `CPA-Core-ex\local-deploy-output-*\cli-proxy-api.exe`. When `local-deploy-artifacts\manager\` holds a freshly built `cpa-manager-plus.exe` or `management.html`, or `local-deploy-artifacts\keeper\` holds a newer `cpa-usage-keeper.exe`, the runner switches to full-stack mode and calls `deploy-local-cpa-stack.ps1` instead. That script stops Manager → Usage Keeper → Core, replaces only the artifacts whose hash differs (Core, Manager, live panel, Usage Keeper), then starts them in the reverse order and health-checks 8317 / 8318 / 18317. A failed health check restores every replaced binary from the backup.
 
-The panel file matters: `runtime\CPA-Manager-Plus\config.json` sets `panelPath` to `panel\management.html`, so the panel served by the live service comes from that file and not from the copy embedded in the binary. Deploy both or the UI silently keeps the old bundle. Receipts land in `ops\local-stack-redeploy\deploy-result.json` with backups under `ops\local-stack-redeploy\backup-<timestamp>\`.
+The panel file matters: `runtime\CPA-Manager-Plus\config.json` sets `panelPath` to `panel\management.html`, so the panel served by the live service comes from that file and not from the copy embedded in the binary. Deploy both or the UI silently keeps the old bundle. To deploy the same build at both Manager and Core panel entry points, pass `-PanelSource <management.html> -SyncCorePanel` to `deploy-local-cpa-stack.ps1`. It updates both panel files with rollback and compares both served HTTP bodies against the artifact hash. Receipts land in `ops\local-stack-redeploy\deploy-result.json` with backups under `ops\local-stack-redeploy\backup-<timestamp>\`.
 
 Rebuild steps for a Manager change:
 

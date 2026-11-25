@@ -5,7 +5,8 @@ param(
     [string]$KeeperBinary = '',
     [string]$PanelSource = '',
     [string]$OpenCodePlugin = '',
-    [string]$Root = 'D:\WILL\AGENT\CPA'
+    [string]$Root = 'D:\WILL\AGENT\CPA',
+    [switch]$SyncCorePanel
 )
 $ErrorActionPreference = 'Stop'
 $opsRoot = Join-Path $Root 'ops\local-stack-redeploy'
@@ -16,6 +17,7 @@ $liveManager = Join-Path $managerRoot 'app\cpa-manager-plus.exe'
 # CPAMP serves the panel from this file when config.json sets panelPath; the
 # embedded copy inside the Manager binary is then ignored.
 $livePanel = Join-Path $managerRoot 'panel\management.html'
+$liveCorePanel = Join-Path $coreRoot 'static\management.html'
 $liveKeeper = Join-Path $Root 'runtime\CPA-Usage-Keeper\cpa-usage-keeper.exe'
 $liveOpenCode = Join-Path $coreRoot 'plugins\windows\amd64\cpa-credential-opencode.dll'
 $serviceRoot = Join-Path $Root 'ops\cpa-windows-services\runtime'
@@ -33,6 +35,7 @@ $services = [ordered]@{
 $startOrder = @('LocalCPA','CPAUsageKeeper','LocalCPAManagerPlus')
 $stopOrder = @('LocalCPAManagerPlus','CPAUsageKeeper','LocalCPA')
 $replaced = @()
+$serviceControlStarted = $false
 $success = $false
 $rollback = 'not-required'
 New-Item -ItemType Directory -Force -Path $opsRoot | Out-Null
@@ -113,7 +116,8 @@ function Restore-Binaries {
             @{ Live = $liveManager; Backup = (Join-Path $backupRoot 'cpa-manager-plus.exe') },
             @{ Live = $livePanel; Backup = (Join-Path $backupRoot 'management.html') },
             @{ Live = $liveKeeper; Backup = (Join-Path $backupRoot 'cpa-usage-keeper.exe') },
-            @{ Live = $liveOpenCode; Backup = (Join-Path $backupRoot 'cpa-credential-opencode.dll') }
+            @{ Live = $liveOpenCode; Backup = (Join-Path $backupRoot 'cpa-credential-opencode.dll') },
+            @{ Live = $liveCorePanel; Backup = (Join-Path $backupRoot 'core-management.html') }
         )) {
         if (Test-Path -LiteralPath $item.Backup) {
             Copy-Item -LiteralPath $item.Backup -Destination $item.Live -Force
@@ -122,6 +126,20 @@ function Restore-Binaries {
     }
 }
 try {
+    if ($SyncCorePanel -and -not $PanelSource) { throw 'SyncCorePanel requires PanelSource' }
+    $panels = @()
+    if ($PanelSource) {
+        $panelFull = [IO.Path]::GetFullPath($PanelSource)
+        if (-not (Test-Path -LiteralPath $panelFull -PathType Leaf)) { throw "Panel source missing: $panelFull" }
+        $panelSourceHash = (Get-FileHash -LiteralPath $panelFull -Algorithm SHA256).Hash
+        $panels += @{ Live = $livePanel; Backup = 'management.html'; URL = 'http://127.0.0.1:18317/management.html' }
+        if ($SyncCorePanel) {
+            $panels += @{ Live = $liveCorePanel; Backup = 'core-management.html'; URL = 'http://127.0.0.1:8317/management.html' }
+        }
+        foreach ($panel in $panels) {
+            if (-not (Test-Path -LiteralPath $panel.Live -PathType Leaf)) { throw "Live panel missing: $($panel.Live)" }
+        }
+    }
     $sources = [ordered]@{
         $liveCore = [IO.Path]::GetFullPath($CoreBinary)
         $liveManager = [IO.Path]::GetFullPath($ManagerBinary)
@@ -162,21 +180,24 @@ try {
         if ((Get-FileHash -LiteralPath $pluginBackup -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $liveOpenCode -Algorithm SHA256).Hash) { throw 'OpenCode backup hash mismatch' }
     }
     Write-Log "Backup created: $backupRoot"
+    $serviceControlStarted = $true
     Stop-CPAStack
-    if ($PanelSource) {
-        $panelFull = [IO.Path]::GetFullPath($PanelSource)
-        if (-not (Test-Path -LiteralPath $panelFull -PathType Leaf)) { throw "Panel source missing: $panelFull" }
-        if (-not (Test-Path -LiteralPath $livePanel -PathType Leaf)) { throw "Live panel missing: $livePanel" }
-        $panelSourceHash = (Get-FileHash -LiteralPath $panelFull -Algorithm SHA256).Hash
-        if ($panelSourceHash -ne (Get-FileHash -LiteralPath $livePanel -Algorithm SHA256).Hash) {
-            Copy-Item -LiteralPath $livePanel -Destination (Join-Path $backupRoot 'management.html') -Force
-            Copy-Item -LiteralPath $panelFull -Destination $livePanel -Force
-            $deployedPanelHash = (Get-FileHash -LiteralPath $livePanel -Algorithm SHA256).Hash
-            if ($deployedPanelHash -ne $panelSourceHash) { throw 'Deployed panel hash mismatch' }
-            $replaced += $livePanel
-            Write-Log ('replaced ' + $livePanel + ' sha256=' + $deployedPanelHash)
+    foreach ($panel in $panels) {
+        $livePanelHash = (Get-FileHash -LiteralPath $panel.Live -Algorithm SHA256).Hash
+        if ($panelSourceHash -ne $livePanelHash) {
+            $panelBackup = Join-Path $backupRoot $panel.Backup
+            Copy-Item -LiteralPath $panel.Live -Destination $panelBackup -Force
+            if ((Get-FileHash -LiteralPath $panelBackup -Algorithm SHA256).Hash -ne $livePanelHash) {
+                throw "Panel backup hash mismatch: $($panel.Live)"
+            }
+            # Record ownership before copying so a failed partial write is rolled back too.
+            $replaced += $panel.Live
+            Copy-Item -LiteralPath $panelFull -Destination $panel.Live -Force
+            $deployedPanelHash = (Get-FileHash -LiteralPath $panel.Live -Algorithm SHA256).Hash
+            if ($deployedPanelHash -ne $panelSourceHash) { throw "Deployed panel hash mismatch: $($panel.Live)" }
+            Write-Log ('replaced ' + $panel.Live + ' sha256=' + $deployedPanelHash)
         } else {
-            Write-Log 'panel already current; skipped'
+            Write-Log ('panel already current; skipped ' + $panel.Live)
         }
     }
     foreach ($pair in $sources.GetEnumerator()) {
@@ -184,13 +205,24 @@ try {
             Write-Log ('skipped ' + $pair.Key + ' (already current)')
             continue
         }
-        Copy-Item -LiteralPath $pair.Value -Destination $pair.Key -Force
         $replaced += $pair.Key
+        Copy-Item -LiteralPath $pair.Value -Destination $pair.Key -Force
         $deployedHash = (Get-FileHash -LiteralPath $pair.Key -Algorithm SHA256).Hash
         if ($deployedHash -ne $hashes[$pair.Key]) { throw "Deployed hash mismatch: $($pair.Key)" }
         Write-Log ('replaced ' + $pair.Key + ' sha256=' + $deployedHash)
     }
     Start-CPAStack
+    if ($SyncCorePanel) {
+        foreach ($panel in $panels) {
+            $response = Invoke-WebRequest -Uri $panel.URL -UseBasicParsing -TimeoutSec 15
+            $response.RawContentStream.Position = 0
+            $servedHash = (Get-FileHash -InputStream $response.RawContentStream -Algorithm SHA256).Hash
+            if ($response.StatusCode -ne 200 -or $servedHash -ne $panelSourceHash) {
+                throw "Served panel hash mismatch: $($panel.URL)"
+            }
+            Write-Log "Verified served panel: $($panel.URL) sha256=$servedHash"
+        }
+    }
     $success = $true
     Write-Log 'SUCCESS: local CPA stack deployed'
     [pscustomobject]@{
@@ -199,7 +231,8 @@ try {
         Manager = [pscustomobject]@{ Source = $sources[$liveManager]; Live = $liveManager; Hash = $hashes[$liveManager] }
         Keeper = if ($KeeperBinary) { [pscustomobject]@{ Source = $sources[$liveKeeper]; Live = $liveKeeper; Hash = $hashes[$liveKeeper] } } else { $null }
         OpenCode = if ($OpenCodePlugin) { [pscustomobject]@{ Source = $sources[$liveOpenCode]; Live = $liveOpenCode; Hash = $hashes[$liveOpenCode] } } else { $null }
-        Panel = if ($PanelSource) { [pscustomobject]@{ Source = [IO.Path]::GetFullPath($PanelSource); Live = $livePanel } } else { $null }
+        Panel = if ($PanelSource) { [pscustomobject]@{ Source = $panelFull; Live = $livePanel; Hash = $panelSourceHash } } else { $null }
+        CorePanel = if ($SyncCorePanel) { [pscustomobject]@{ Source = $panelFull; Live = $liveCorePanel; Hash = $panelSourceHash } } else { $null }
         Backup = $backupRoot
         Services = $startOrder
         Time = (Get-Date -Format o)
@@ -208,14 +241,16 @@ try {
     $failure = $_.Exception.Message
     Write-Log "FAILED: $failure"
     try {
-        Stop-CPAStack
-        if ($replaced.Count -gt 0) {
-            Restore-Binaries
-            $rollback = 'restored-from-backup'
-        } else {
-            $rollback = 'service-restored-no-binary-change'
+        if ($serviceControlStarted) {
+            Stop-CPAStack
+            if ($replaced.Count -gt 0) {
+                Restore-Binaries
+                $rollback = 'restored-from-backup'
+            } else {
+                $rollback = 'service-restored-no-binary-change'
+            }
+            Start-CPAStack
         }
-        Start-CPAStack
         Write-Log "ROLLBACK: $rollback"
     } catch {
         $rollback = 'FAILED: ' + $_.Exception.Message

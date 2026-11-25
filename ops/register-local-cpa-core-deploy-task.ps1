@@ -7,19 +7,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $rootPath = [IO.Path]::GetFullPath($Root)
 $runner = Join-Path $rootPath 'ops\run-local-cpa-core-deploy-task.ps1'
-$powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$launcher = Join-Path $rootPath 'ops\run-local-cpa-core-deploy-task.vbs'
+$wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this registration script from an elevated PowerShell.'
 }
-if (-not (Test-Path -LiteralPath $runner -PathType Leaf)) {
-    throw "Task runner missing: $runner"
+foreach ($file in $runner, $launcher, $wscript) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Task launcher file missing: $file" }
 }
 
-$action = New-ScheduledTaskAction -Execute $powerShell -Argument (
-    '-NoProfile -ExecutionPolicy Bypass -File "' + $runner + '" -Root "' + $rootPath + '"'
+$action = New-ScheduledTaskAction -Execute $wscript -Argument (
+    '//B //Nologo "' + $launcher + '" "' + $runner + '" "' + $rootPath + '"'
 )
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
@@ -33,4 +34,5 @@ $registered = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
     runLevel = [string]$registered.Principal.RunLevel
     user = [string]$registered.Principal.UserId
     runner = $runner
+    launcher = $launcher
 }
