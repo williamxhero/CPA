@@ -12,17 +12,22 @@
 
 [CmdletBinding()]
 param(
-    [string]$Path
+    [string[]]$Path
 )
 
 $ErrorActionPreference = 'Stop'
 
 if (-not $Path) {
-    $Path = Join-Path $PSScriptRoot 'CatalogIdentity.Tests.ps1'
+    $Path = @(
+        (Join-Path $PSScriptRoot 'CatalogIdentity.Tests.ps1'),
+        (Join-Path $PSScriptRoot 'CatalogGuardHook.Tests.ps1')
+    )
 }
-if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-    Write-Host "test file not found: $Path"
-    exit 1
+foreach ($file in @($Path)) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        Write-Host "test file not found: $file"
+        exit 1
+    }
 }
 
 $result = Invoke-Pester -Path $Path -PassThru
@@ -33,6 +38,6 @@ if ($null -eq $result) {
 }
 
 Write-Host ("pester: total={0} passed={1} failed={2} skipped={3} path={4}" -f `
-        $result.TotalCount, $result.PassedCount, $result.FailedCount, $result.SkippedCount, $Path)
+        $result.TotalCount, $result.PassedCount, $result.FailedCount, $result.SkippedCount, ($Path -join '; '))
 
 exit $result.FailedCount
