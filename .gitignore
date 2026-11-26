@@ -16,15 +16,18 @@
 /ops/*
 !/ops/catalog-seal-repair.ps1
 !/ops/catalog-identity-guard.ps1
+!/ops/repair-catalog-identity-window.ps1
 !/ops/lib/
 !/ops/lib/*
 !/ops/lib/CatalogIdentity.ps1
 !/ops/lib/CatalogGuardHook.ps1
+!/ops/lib/CpaStackControl.ps1
 !/ops/tests/
 /ops/tests/*
 !/ops/tests/CatalogIdentity.Tests.ps1
 !/ops/tests/CatalogFixtures.ps1
 !/ops/tests/CatalogGuardHook.Tests.ps1
+!/ops/tests/CatalogWindow.Tests.ps1
 !/ops/tests/run-tests.ps1
 
 # Ops documentation (written by a later ticket)
