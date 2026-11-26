@@ -84,6 +84,9 @@ function Invoke-CatalogIdentityGuard {
     $drifted = New-Object 'System.Collections.Generic.List[object]'
     $blockedRecords = New-Object 'System.Collections.Generic.List[object]'
     $ambiguousRecords = New-Object 'System.Collections.Generic.List[object]'
+    # Readiness is a set of records, never the sum of overlapping symptoms:
+    # a record can be drifted, blocked and deleted at the same time.
+    $notReadyIds = New-Object 'System.Collections.Generic.HashSet[string]'
     $driftByPath = [ordered]@{}
 
     foreach ($entry in $entries) {
@@ -98,6 +101,7 @@ function Invoke-CatalogIdentityGuard {
             if ($ownership.Ambiguous) {
                 $inUse++
                 $ambiguousInUse++
+                [void]$notReadyIds.Add($entry.Id)
                 $record = $entry.Record
                 [void]$ambiguousRecords.Add([pscustomobject]@{
                         Id         = $entry.Id
@@ -120,11 +124,13 @@ function Invoke-CatalogIdentityGuard {
 
         if ($blocked) {
             $blockedInUse++
+            [void]$notReadyIds.Add($entry.Id)
             [void]$blockedRecords.Add([pscustomobject]@{ Id = $entry.Id; Owner = $owner; Kind = $kind; Family = $family })
         }
-        if ($deleted) { $deletedInUse++ }
+        if ($deleted) { $deletedInUse++; [void]$notReadyIds.Add($entry.Id) }
 
         if ($recordSeal -ne $seals[$owner]) {
+            [void]$notReadyIds.Add($entry.Id)
             [void]$drifted.Add([pscustomobject]@{
                 Id          = $entry.Id
                 Owner       = $owner
@@ -138,7 +144,7 @@ function Invoke-CatalogIdentityGuard {
         }
     }
 
-    $notReady = $ambiguousInUse + $blockedInUse + $deletedInUse + $drifted.Count
+    $notReady = $notReadyIds.Count
     $unhealthy = ($notReady -gt 0)
 
     if (-not $unhealthy) {
