@@ -10,3 +10,20 @@
 !/docs/architecture/
 /docs/architecture/*
 !/docs/architecture/provider-scheduling.md
+
+# Ops tooling: resource catalog identity repair and guard
+!/ops/
+/ops/*
+!/ops/catalog-seal-repair.ps1
+!/ops/catalog-identity-guard.ps1
+!/ops/lib/
+!/ops/lib/*
+!/ops/lib/CatalogIdentity.ps1
+!/ops/tests/
+/ops/tests/*
+!/ops/tests/CatalogIdentity.Tests.ps1
+!/ops/tests/run-tests.ps1
+
+# Ops documentation (written by a later ticket)
+!/docs/ops/
+!/docs/ops/*
