@@ -9,6 +9,7 @@ param(
     [switch]$SyncCorePanel
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'lib\CatalogGuardHook.ps1')
 $opsRoot = Join-Path $Root 'ops\local-stack-redeploy'
 $coreRoot = Join-Path $Root 'runtime\CPA-Core'
 $managerRoot = Join-Path $Root 'runtime\CPA-Manager-Plus'
@@ -222,6 +223,19 @@ try {
             }
             Write-Log "Verified served panel: $($panel.URL) sha256=$servedHash"
         }
+    }
+    # Post-start catalog identity check: read-only, appended to this deploy log,
+    # and a non-zero result must not change this deploy's own result.
+    $catalogGuardExit = 2
+    try {
+        $catalogGuardExit = Invoke-CatalogGuardAfterStart -RepoRoot $Root -LogPath $logPath -ConfigPath (Join-Path $coreRoot 'config.yaml')
+    } catch {
+        Write-Log "WARN: catalog identity guard hook failed: $($_.Exception.Message)"
+    }
+    if ($catalogGuardExit -ne 0) {
+        $catalogGuardWarning = 'WARN: catalog identity guard exit={0}; see {1}' -f $catalogGuardExit, $logPath
+        Write-Log $catalogGuardWarning
+        Write-Warning $catalogGuardWarning
     }
     $success = $true
     Write-Log 'SUCCESS: local CPA stack deployed'

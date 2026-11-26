@@ -210,6 +210,11 @@ function Invoke-CatalogSealRepair {
     $mode = 'dry-run'
     if ($Apply) { $mode = 'apply' }
 
+    # The tool requires the service to be stopped and therefore cannot observe
+    # the post-start state itself; print the exact follow-up command instead.
+    $guardPath = Join-Path $PSScriptRoot 'catalog-identity-guard.ps1'
+    $guardCommand = 'powershell -NoProfile -File "' + $guardPath + '" -ConfigPath "' + $cfg + '"'
+
     Write-CatalogReport "catalog: $catalogPath"
     Write-CatalogReport "auth directory: $authDirPath"
     Write-CatalogReport "source files sealed: $($sourceFiles.Count)"
@@ -237,6 +242,8 @@ function Invoke-CatalogSealRepair {
     $needWrite = ($patch.Count -gt 0) -or ($currentSourceSeal -ne $newSourceSeal)
     if (-not $needWrite) {
         Write-CatalogReport ("summary: mode=apply records=$($entries.Count) patched=0 unchanged=$unchanged unresolved=$($unresolved.Count) state=already-consistent writes=0")
+        Write-CatalogReport "next: start the $ServiceName service, then verify the catalog identity with:"
+        Write-CatalogReport "  $guardCommand"
         return 0
     }
 
@@ -296,6 +303,8 @@ function Invoke-CatalogSealRepair {
 
     Write-CatalogReport "self-check: ok ($($patch.Count) patched records sealed and unblocked)"
     Write-CatalogReport ("summary: mode=apply records=$($entries.Count) patched=$($patch.Count) unchanged=$unchanged unresolved=$($unresolved.Count) backup=$backupDir exit=0")
+    Write-CatalogReport "next: start the $ServiceName service, then verify the catalog identity with:"
+    Write-CatalogReport "  $guardCommand"
     return 0
 }
 
