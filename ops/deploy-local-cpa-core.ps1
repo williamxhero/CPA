@@ -144,13 +144,18 @@ try {
     Start-CPAStack
     # Post-start catalog identity check: read-only, appended to this deploy log,
     # and a non-zero result must not change this deploy's own result.
-    $catalogGuardExit = 2
+    $catalogGuardExit = $null
     try {
         $catalogGuardExit = Invoke-CatalogGuardAfterStart -RepoRoot $Root -LogPath $logPath -ConfigPath (Join-Path $runtimeRoot 'config.yaml')
     } catch {
         Write-Log "WARN: catalog identity guard hook failed: $($_.Exception.Message)"
     }
-    if ($catalogGuardExit -ne 0) {
+    if ($null -eq $catalogGuardExit) {
+        $catalogGuardWarning = 'WARN: catalog identity guard could not run; see {0}' -f $logPath
+        Write-Log $catalogGuardWarning
+        Write-Warning $catalogGuardWarning
+    }
+    elseif ($catalogGuardExit -ne 0) {
         $catalogGuardWarning = 'WARN: catalog identity guard exit={0}; see {1}' -f $catalogGuardExit, $logPath
         Write-Log $catalogGuardWarning
         Write-Warning $catalogGuardWarning

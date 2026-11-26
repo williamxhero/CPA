@@ -13,7 +13,7 @@
     still has an owning source file and writes back only:
       * file_seal    the freshly computed seal of the owning file
       * blocked      false
-      * deleted      false (a deleted record whose source still exists is re-blocked)
+      * deleted      false (an in-use record marked deleted is un-deleted)
     plus the catalog-wide source_seal. Record targets, incarnation/version fields,
     instance identity, the gate ledger, the gate anchor and seal.key are never
     written.
@@ -91,78 +91,31 @@ function Invoke-CatalogSealRepair {
         [switch]$Apply
     )
 
-    # --- preconditions -----------------------------------------------------
-
-    $cfg = Resolve-CatalogPath -Path $ConfigPath
-    if (-not [System.IO.File]::Exists($cfg)) {
-        Write-CatalogReport "precondition failed: config file not found: $cfg"
+    $context = Resolve-CatalogContext -ConfigPath $ConfigPath -StateDir $StateDir -AuthDir $AuthDir
+    if (-not $context.Ok) {
+        Write-CatalogReport $context.Message
         return 2
     }
-    $cfgDir = Split-Path -Parent $cfg
 
-    if ($StateDir) {
-        $stateDirPath = Resolve-CatalogPath -Path $StateDir -Base $cfgDir
-    }
-    else {
-        $stateDirPath = Join-Path $cfgDir '.resource-catalog'
-    }
-
-    if ($AuthDir) {
-        $authDirPath = Resolve-CatalogPath -Path $AuthDir -Base $cfgDir
-    }
-    else {
-        $authDirPath = Resolve-CatalogAuthDir -ConfigPath $cfg
-    }
+    $cfg = $context.ConfigPath
+    $catalogPath = $context.CatalogPath
+    $authDirPath = $context.AuthDir
+    $sourceFiles = $context.SourceFiles
+    $index = $context.Index
+    $state = $context.State
+    $seals = $context.Seals
 
     if ($BackupRoot) {
-        $backupRootPath = Resolve-CatalogPath -Path $BackupRoot -Base $cfgDir
+        $backupRootPath = Resolve-CatalogPath -Path $BackupRoot -Base $context.ConfigDir
     }
     else {
-        $backupRootPath = Join-Path $cfgDir '.catalog-backups'
-    }
-
-    $catalogPath = Join-Path $stateDirPath 'catalog.json'
-    $keyPath = Join-Path $stateDirPath 'seal.key'
-    $floorPath = Join-Path $stateDirPath 'gate-floor-v1'
-    $anchorPath = Get-CatalogGateAnchorPath -ConfigPath $cfg
-
-    $required = @(
-        @{ Label = 'catalog state'; Path = $catalogPath },
-        @{ Label = 'seal key'; Path = $keyPath },
-        @{ Label = 'gate floor ledger'; Path = $floorPath },
-        @{ Label = 'gate anchor'; Path = $anchorPath }
-    )
-    foreach ($item in $required) {
-        if (-not [System.IO.File]::Exists($item.Path)) {
-            Write-CatalogReport "precondition failed: $($item.Label) missing: $($item.Path)"
-            return 2
-        }
+        $backupRootPath = Join-Path $context.ConfigDir '.catalog-backups'
     }
 
     if (Test-CatalogServiceRunning -Name $ServiceName) {
         Write-CatalogReport "precondition failed: Windows service '$ServiceName' is Running; stop it before repairing the catalog"
         return 2
     }
-
-    # --- load --------------------------------------------------------------
-
-    $key = Get-CatalogSealKey -StateDir $stateDirPath
-
-    $sourceFiles = @(Get-CatalogSourceFiles -ConfigPath $cfg -AuthDir $authDirPath)
-    $sourceFiles = @($sourceFiles | Where-Object { [System.IO.File]::Exists($_) })
-    if (-not (Test-Path -LiteralPath $authDirPath -PathType Container)) {
-        Write-CatalogReport "note: auth directory not found, only the config file is sealed: $authDirPath"
-    }
-
-    $index = Get-CatalogSourceIndex -SourceFiles $sourceFiles
-    $state = Read-CatalogState -Path $catalogPath
-
-    $seals = @{}
-    foreach ($file in $sourceFiles) {
-        $seals[$file] = Get-CatalogFileSeal -Key $key -Path $file
-    }
-
-    # --- classify ----------------------------------------------------------
 
     $entries = @(Get-CatalogRecordList -State $state)
     $patch = New-Object 'System.Collections.Generic.List[object]'
@@ -203,9 +156,7 @@ function Invoke-CatalogSealRepair {
     }
 
     $currentSourceSeal = [string](Get-CatalogValue -Object $state -Name 'source_seal' -Default '')
-    $newSourceSeal = Get-CatalogSourceSeal -Key $key -Files $sourceFiles
-
-    # --- report ------------------------------------------------------------
+    $newSourceSeal = Get-CatalogSourceSeal -Key $context.Key -Files $sourceFiles
 
     $mode = 'dry-run'
     if ($Apply) { $mode = 'apply' }
@@ -237,8 +188,6 @@ function Invoke-CatalogSealRepair {
         return 0
     }
 
-    # --- apply -------------------------------------------------------------
-
     $needWrite = ($patch.Count -gt 0) -or ($currentSourceSeal -ne $newSourceSeal)
     if (-not $needWrite) {
         Write-CatalogReport ("summary: mode=apply records=$($entries.Count) patched=0 unchanged=$unchanged unresolved=$($unresolved.Count) state=already-consistent writes=0")
@@ -255,9 +204,9 @@ function Invoke-CatalogSealRepair {
         $backupDir = Join-Path $backupRootPath ($stamp + '-' + $suffix)
     }
     New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-    Get-ChildItem -LiteralPath $stateDirPath -Force |
+    Get-ChildItem -LiteralPath $context.StateDir -Force |
         Copy-Item -Destination $backupDir -Recurse -Force
-    Copy-Item -LiteralPath $anchorPath -Destination (Join-Path $backupDir (Split-Path -Leaf $anchorPath)) -Force
+    Copy-Item -LiteralPath $context.AnchorPath -Destination (Join-Path $backupDir (Split-Path -Leaf $context.AnchorPath)) -Force
     Write-CatalogReport "backup: $backupDir"
 
     foreach ($item in $patch) {
@@ -267,8 +216,6 @@ function Invoke-CatalogSealRepair {
     }
     Set-CatalogValue -Object $state -Name 'source_seal' -Value $newSourceSeal
     Write-CatalogState -Path $catalogPath -State $state
-
-    # --- self-check --------------------------------------------------------
 
     $expected = @{}
     foreach ($item in $patch) {

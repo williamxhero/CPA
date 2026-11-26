@@ -57,66 +57,19 @@ function Invoke-CatalogIdentityGuard {
         [string]$AuthDir
     )
 
-    # --- preconditions -----------------------------------------------------
-
-    $cfg = Resolve-CatalogPath -Path $ConfigPath
-    if (-not [System.IO.File]::Exists($cfg)) {
-        Write-CatalogReport "precondition failed: config file not found: $cfg"
+    $context = Resolve-CatalogContext -ConfigPath $ConfigPath -StateDir $StateDir -AuthDir $AuthDir
+    if (-not $context.Ok) {
+        Write-CatalogReport $context.Message
         return 2
     }
-    $cfgDir = Split-Path -Parent $cfg
 
-    if ($StateDir) {
-        $stateDirPath = Resolve-CatalogPath -Path $StateDir -Base $cfgDir
-    }
-    else {
-        $stateDirPath = Join-Path $cfgDir '.resource-catalog'
-    }
-
-    if ($AuthDir) {
-        $authDirPath = Resolve-CatalogPath -Path $AuthDir -Base $cfgDir
-    }
-    else {
-        $authDirPath = Resolve-CatalogAuthDir -ConfigPath $cfg
-    }
-
-    $catalogPath = Join-Path $stateDirPath 'catalog.json'
-    $keyPath = Join-Path $stateDirPath 'seal.key'
-    $floorPath = Join-Path $stateDirPath 'gate-floor-v1'
-    $anchorPath = Get-CatalogGateAnchorPath -ConfigPath $cfg
-
-    $required = @(
-        @{ Label = 'catalog state'; Path = $catalogPath },
-        @{ Label = 'seal key'; Path = $keyPath },
-        @{ Label = 'gate floor ledger'; Path = $floorPath },
-        @{ Label = 'gate anchor'; Path = $anchorPath }
-    )
-    foreach ($item in $required) {
-        if (-not [System.IO.File]::Exists($item.Path)) {
-            Write-CatalogReport "precondition failed: $($item.Label) missing: $($item.Path)"
-            return 2
-        }
-    }
-
-    # --- load --------------------------------------------------------------
-
-    $key = Get-CatalogSealKey -StateDir $stateDirPath
-
-    $sourceFiles = @(Get-CatalogSourceFiles -ConfigPath $cfg -AuthDir $authDirPath)
-    $sourceFiles = @($sourceFiles | Where-Object { [System.IO.File]::Exists($_) })
-    if (-not (Test-Path -LiteralPath $authDirPath -PathType Container)) {
-        Write-CatalogReport "note: auth directory not found, only the config file is sealed: $authDirPath"
-    }
-
-    $index = Get-CatalogSourceIndex -SourceFiles $sourceFiles
-    $state = Read-CatalogState -Path $catalogPath
-
-    $seals = @{}
-    foreach ($file in $sourceFiles) {
-        $seals[$file] = Get-CatalogFileSeal -Key $key -Path $file
-    }
-
-    # --- compare -----------------------------------------------------------
+    $cfg = $context.ConfigPath
+    $catalogPath = $context.CatalogPath
+    $authDirPath = $context.AuthDir
+    $sourceFiles = $context.SourceFiles
+    $index = $context.Index
+    $state = $context.State
+    $seals = $context.Seals
 
     $entries = @(Get-CatalogRecordList -State $state)
     $inUse = 0

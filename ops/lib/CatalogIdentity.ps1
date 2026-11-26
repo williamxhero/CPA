@@ -16,8 +16,6 @@
     with object keys sorted by ordinal order and strings JSON escaped.
 #>
 
-#region native file identity
-
 if (-not ([System.Management.Automation.PSTypeName]'CpaCatalogNative').Type) {
     Add-Type -TypeDefinition @'
 using System;
@@ -50,11 +48,10 @@ public static class CpaCatalogNative
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
 
-    // 0 access, share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+    // 0 access, share read/write/delete, OPEN_EXISTING, no create flags.
     private const uint GenericRead = 0;
     private const uint ShareAll = 7;
     private const uint OpenExisting = 3;
-    private const uint BackupSemantics = 0x02000000;
     private const uint FileFlagNone = 0;
 
     public static string GetIdentity(string path)
@@ -88,10 +85,6 @@ public static class CpaCatalogNative
 }
 '@
 }
-
-#endregion
-
-#region paths
 
 function Resolve-CatalogPath {
     <#
@@ -204,10 +197,6 @@ function Get-CatalogSourceFiles {
 
     return $files.ToArray()
 }
-
-#endregion
-
-#region hashing
 
 function Get-CatalogHmacHex {
     <#
@@ -355,10 +344,6 @@ function Get-CatalogSealKey {
     return , $key
 }
 
-#endregion
-
-#region state
-
 function Read-CatalogState {
     <#
     .SYNOPSIS
@@ -500,10 +485,6 @@ function Get-CatalogRecordList {
     return $list.ToArray()
 }
 
-#endregion
-
-#region ownership
-
 function Get-CatalogSourceIndex {
     <#
     .SYNOPSIS
@@ -565,22 +546,20 @@ function Get-CatalogRecordOwner {
 
     $configFull = Resolve-CatalogPath -Path $ConfigPath
 
-    # (a) auth JSON owns its own resource id, even when the config also
-    #     mentions it (for example inside a quota-resource-bindings list).
+    # The auth JSON owns its own resource id, even when the config also mentions
+    # it (for example inside a quota-resource-bindings list).
     foreach ($file in $SourceFiles) {
         $entry = $Keys[$file]
         if ($null -eq $entry) { continue }
         if ($entry.ResourceId -and ($entry.ResourceId -eq $RecordId)) { return $file }
     }
 
-    # (b) the config file when it names the id exactly once.
     $configEntry = $Keys[$configFull]
     if ($null -ne $configEntry) {
         $occurrences = [regex]::Matches($configEntry.Text, [regex]::Escape($RecordId))
         if ($occurrences.Count -eq 1) { return $configFull }
     }
 
-    # (c) exactly one source file that mentions the id at all.
     $hits = New-Object 'System.Collections.Generic.List[string]'
     foreach ($file in $SourceFiles) {
         $entry = $Keys[$file]
@@ -593,10 +572,6 @@ function Get-CatalogRecordOwner {
 
     return $null
 }
-
-#endregion
-
-#region service / reporting
 
 function Test-CatalogServiceRunning {
     <#
@@ -625,4 +600,108 @@ function Write-CatalogReport {
     Write-Host $Message
 }
 
-#endregion
+function Resolve-CatalogContext {
+    <#
+    .SYNOPSIS
+        Resolve the paths and sealed state that both catalog identity tools need.
+    .DESCRIPTION
+        Runs the config resolution, the ordered precondition checks and the load
+        phase shared by ops\catalog-identity-guard.ps1 and
+        ops\catalog-seal-repair.ps1. The order is fixed: config file, state and
+        auth directory, catalog.json, seal.key, the gate floor ledger, the gate
+        anchor beside the config, then the seal key, the source file list and
+        index, the catalog state and one seal per source file.
+
+        Nothing is written. A failed precondition is returned as
+        { Ok = $false; Message = 'precondition failed: ...' }, and so is any
+        error thrown while loading (an empty or corrupt seal.key, an unparsable
+        catalog.json, an unreadable source file). Both callers report that
+        message and exit 2, so a broken load is never reported as drift or as a
+        failed post-write self-check.
+    .OUTPUTS
+        { Ok = $true; ConfigPath; ConfigDir; StateDir; AuthDir; CatalogPath;
+          KeyPath; FloorPath; AnchorPath; Key; SourceFiles; Index; State; Seals }
+        or { Ok = $false; Message }.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$ConfigPath,
+        [string]$StateDir,
+        [string]$AuthDir
+    )
+
+    $cfg = Resolve-CatalogPath -Path $ConfigPath
+    if (-not [System.IO.File]::Exists($cfg)) {
+        return @{ Ok = $false; Message = "precondition failed: config file not found: $cfg" }
+    }
+    $cfgDir = Split-Path -Parent $cfg
+
+    if ($StateDir) {
+        $stateDirPath = Resolve-CatalogPath -Path $StateDir -Base $cfgDir
+    }
+    else {
+        $stateDirPath = Join-Path $cfgDir '.resource-catalog'
+    }
+
+    if ($AuthDir) {
+        $authDirPath = Resolve-CatalogPath -Path $AuthDir -Base $cfgDir
+    }
+    else {
+        $authDirPath = Resolve-CatalogAuthDir -ConfigPath $cfg
+    }
+
+    $catalogPath = Join-Path $stateDirPath 'catalog.json'
+    $keyPath = Join-Path $stateDirPath 'seal.key'
+    $floorPath = Join-Path $stateDirPath 'gate-floor-v1'
+    $anchorPath = Get-CatalogGateAnchorPath -ConfigPath $cfg
+
+    $required = @(
+        @{ Label = 'catalog state'; Path = $catalogPath },
+        @{ Label = 'seal key'; Path = $keyPath },
+        @{ Label = 'gate floor ledger'; Path = $floorPath },
+        @{ Label = 'gate anchor'; Path = $anchorPath }
+    )
+    foreach ($item in $required) {
+        if (-not [System.IO.File]::Exists($item.Path)) {
+            return @{ Ok = $false; Message = "precondition failed: $($item.Label) missing: $($item.Path)" }
+        }
+    }
+
+    try {
+        $key = Get-CatalogSealKey -StateDir $stateDirPath
+
+        $sourceFiles = @(Get-CatalogSourceFiles -ConfigPath $cfg -AuthDir $authDirPath)
+        $sourceFiles = @($sourceFiles | Where-Object { [System.IO.File]::Exists($_) })
+        if (-not (Test-Path -LiteralPath $authDirPath -PathType Container)) {
+            Write-CatalogReport "note: auth directory not found, only the config file is sealed: $authDirPath"
+        }
+
+        $index = Get-CatalogSourceIndex -SourceFiles $sourceFiles
+        $state = Read-CatalogState -Path $catalogPath
+
+        $seals = @{}
+        foreach ($file in $sourceFiles) {
+            $seals[$file] = Get-CatalogFileSeal -Key $key -Path $file
+        }
+    }
+    catch {
+        return @{ Ok = $false; Message = ('precondition failed: ' + $_.Exception.Message) }
+    }
+
+    return @{
+        Ok          = $true
+        ConfigPath  = $cfg
+        ConfigDir   = $cfgDir
+        StateDir    = $stateDirPath
+        AuthDir     = $authDirPath
+        CatalogPath = $catalogPath
+        KeyPath     = $keyPath
+        FloorPath   = $floorPath
+        AnchorPath  = $anchorPath
+        Key         = $key
+        SourceFiles = $sourceFiles
+        Index       = $index
+        State       = $state
+        Seals       = $seals
+    }
+}

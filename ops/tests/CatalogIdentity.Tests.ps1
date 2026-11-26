@@ -20,6 +20,23 @@ $script:libPath = Join-Path $repoRoot 'ops\lib\CatalogIdentity.ps1'
 $script:repairScript = Join-Path $repoRoot 'ops\catalog-seal-repair.ps1'
 $script:guardScript = Join-Path $repoRoot 'ops\catalog-identity-guard.ps1'
 
+# Known-answer vectors use this fixed key: the 32 bytes 0x00..0x1f.
+$script:knownAnswerKey = [byte[]](0..31)
+
+# The source_seal known answer needs fixed file paths, because the absolute path
+# of every source file is part of the seal input. This literal directory is the
+# one the vector below was computed for; the test is skipped when it cannot be
+# created, because the literal value then cannot apply.
+$script:knownAnswerDir = 'C:\Windows\Temp\cpa-catalog-known-answer'
+$script:knownAnswerAvailable = $false
+try {
+    New-Item -ItemType Directory -Path $script:knownAnswerDir -Force -ErrorAction Stop | Out-Null
+    $script:knownAnswerAvailable = $true
+}
+catch {
+    $script:knownAnswerAvailable = $false
+}
+
 . $script:libPath
 . (Join-Path $PSScriptRoot 'CatalogFixtures.ps1')
 
@@ -68,7 +85,7 @@ Describe 'CatalogIdentity helpers' {
         $reverse | Should Be $forward
     }
 
-    It 'writes catalog state as UTF-8 without BOM and leaves no temp file behind' {
+    It 'writes catalog state as UTF-8 without BOM and leaves no scratch file behind' {
         $fixture = New-CatalogFixture -Root (New-FixtureRoot)
         try {
             $state = Get-FixtureCatalogState -Fixture $fixture
@@ -77,11 +94,66 @@ Describe 'CatalogIdentity helpers' {
             $bytes = [System.IO.File]::ReadAllBytes($fixture.CatalogPath)
             ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should Be $false
 
-            $leftovers = @(Get-ChildItem -LiteralPath $fixture.StateDir -Force -Filter '.catalog.json.tmp-*')
-            $leftovers.Count | Should Be 0
+            # A second write must leave the state directory holding exactly the
+            # expected entries: the catalog state, the seal key and the gate
+            # floor ledger, and nothing else.
+            Write-CatalogState -Path $fixture.CatalogPath -State $state
+            $entries = @(Get-ChildItem -LiteralPath $fixture.StateDir -Force | ForEach-Object { $_.Name } | Sort-Object)
+            ($entries -join ',') | Should Be 'catalog.json,gate-floor-v1,seal.key'
+
+            $rewritten = [System.IO.File]::ReadAllBytes($fixture.CatalogPath)
+            ($rewritten[0] -eq 0xEF -and $rewritten[1] -eq 0xBB -and $rewritten[2] -eq 0xBF) | Should Be $false
         }
         finally {
             Remove-FixtureRoot -Root $fixture.Root
+        }
+    }
+}
+
+Describe 'catalog identity known-answer vectors' {
+    It 'computes file_seal from an independent literal HMAC-SHA256 vector' {
+        # Independent known-answer vector. Expected value computed once outside
+        # this repository with raw .NET HMACSHA256 (no helper of this module):
+        #   key      = bytes 0x00..0x1f
+        #   identity = 1234567890:111:222:333:444
+        #   seal     = hex(HMAC_SHA256(key, ascii(identity)))
+        Mock Get-CatalogFileIdentity { return '1234567890:111:222:333:444' }
+
+        $seal = Get-CatalogFileSeal -Key $script:knownAnswerKey -Path 'not-read-because-the-identity-is-stubbed'
+        $seal | Should Be 'eeaea3ad312d28351993c9cdf4aedec6990edb36c8ffb8ddbe587de26448cd7c'
+    }
+
+    It 'computes source_seal from an independent literal vector over two fixed files' -Skip:(-not $script:knownAnswerAvailable) {
+        # Independent known-answer vector over the two literal source files
+        # C:\Windows\Temp\cpa-catalog-known-answer\a.txt (content 'alpha',
+        # identity 1:2:3:4:5) and b.txt (content 'beta', identity 6:7:8:9:10),
+        # with the same key as the vector above. Computed once outside this
+        # repository from the documented algorithm with raw .NET HMACSHA256 and
+        # hand-built JSON, never with the helpers under test:
+        #   fileSeal    = hex(HMAC(key, ascii(identity)))
+        #   contentSeal = hex(HMAC(key, fileBytes))
+        #   leaf        = hex(HMAC(key, utf8('["<fileSeal>","<contentSeal>"]')))
+        #   source_seal = hex(HMAC(key, utf8(json({path: leaf}) ordinalsorted)))
+        Mock Get-CatalogFileIdentity {
+            param($Path)
+            if ($Path -like '*a.txt') { return '1:2:3:4:5' }
+            return '6:7:8:9:10'
+        }
+
+        $ascii = New-Object System.Text.ASCIIEncoding
+        $fileA = Join-Path $script:knownAnswerDir 'a.txt'
+        $fileB = Join-Path $script:knownAnswerDir 'b.txt'
+        try {
+            [System.IO.File]::WriteAllBytes($fileA, $ascii.GetBytes('alpha'))
+            [System.IO.File]::WriteAllBytes($fileB, $ascii.GetBytes('beta'))
+
+            $seal = Get-CatalogSourceSeal -Key $script:knownAnswerKey -Files @($fileA, $fileB)
+            $seal | Should Be '1b8ac767dba63d4d558db3c1ac1fec4aabb3855ca193612c86df6cd54eaaed0e'
+        }
+        finally {
+            if (Test-Path -LiteralPath $script:knownAnswerDir) {
+                Remove-Item -LiteralPath $script:knownAnswerDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 }
@@ -224,6 +296,30 @@ Describe 'catalog-seal-repair' {
         }
     }
 
+    It 'returns 2 and reports a load failure when seal.key is empty' {
+        $fx = $script:repairFixture
+        [System.IO.File]::WriteAllBytes($fx.SealKeyPath, (New-Object byte[] 0))
+        $before = Get-TreeFingerprint -Root $fx.Root
+
+        $output = @(. $script:repairScript -ConfigPath $fx.ConfigPath -Apply)
+        $output[-1] | Should Be 2
+
+        $text = Get-ReportText -Lines $script:repairReport
+        $text | Should Match 'precondition failed: catalog seal key: file is empty'
+        $text | Should Not Match 'self-check failed'
+        (Get-TreeFingerprint -Root $fx.Root) | Should Be $before
+        (Test-Path -LiteralPath $fx.BackupRoot) | Should Be $false
+    }
+
+    It 'returns 2 and reports a load failure when catalog.json is truncated' {
+        $fx = $script:repairFixture
+        [System.IO.File]::WriteAllText($fx.CatalogPath, '{"records":')
+
+        $output = @(. $script:repairScript -ConfigPath $fx.ConfigPath -Apply)
+        $output[-1] | Should Be 2
+        (Get-ReportText -Lines $script:repairReport) | Should Match 'precondition failed: catalog state: not valid JSON'
+    }
+
     It 'repairs the deleted-in-use variant and leaves the catalog healthy' {
         $root = New-FixtureRoot
         try {
@@ -329,5 +425,23 @@ Describe 'catalog-identity-guard' {
         $output = @(. $script:guardScript -ConfigPath $fx.ConfigPath -AuthDir $fx.AuthDir)
         $output[-1] | Should Be 2
         (Get-ReportText -Lines $script:guardReport) | Should Match 'config file not found'
+    }
+
+    It 'fails with exit code 2 when seal.key is empty' {
+        $fx = New-CatalogFixture -Root $script:guardRoot -Variant Healthy
+        [System.IO.File]::WriteAllBytes($fx.SealKeyPath, (New-Object byte[] 0))
+
+        $output = @(. $script:guardScript -ConfigPath $fx.ConfigPath -AuthDir $fx.AuthDir)
+        $output[-1] | Should Be 2
+        (Get-ReportText -Lines $script:guardReport) | Should Match 'precondition failed: catalog seal key: file is empty'
+    }
+
+    It 'fails with exit code 2 when catalog.json is truncated' {
+        $fx = New-CatalogFixture -Root $script:guardRoot -Variant Healthy
+        [System.IO.File]::WriteAllText($fx.CatalogPath, '{"records":')
+
+        $output = @(. $script:guardScript -ConfigPath $fx.ConfigPath -AuthDir $fx.AuthDir)
+        $output[-1] | Should Be 2
+        (Get-ReportText -Lines $script:guardReport) | Should Match 'precondition failed: catalog state: not valid JSON'
     }
 }
