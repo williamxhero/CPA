@@ -521,16 +521,87 @@ function Get-CatalogSourceIndex {
     return $index
 }
 
+function Get-CatalogRecordOwnership {
+    <#
+    .SYNOPSIS
+        Resolve a record's owner together with every source file that mentions
+        the record id.
+    .DESCRIPTION
+        Owner priority, unchanged:
+          (a) an auth JSON whose root resource_id equals the record id;
+          (b) the config file, when its text contains the id exactly once;
+          (c) exactly one source file whose text contains the id;
+          (d) otherwise none.
+
+        Candidates are all source files whose text contains the id. They let a
+        caller tell the two shapes of "no owner" apart: no candidate at all
+        means the id is not in use, while two or more candidates mean the id is
+        in use but no source file owns it uniquely (ambiguous in use).
+    .OUTPUTS
+        Hashtable @{ Owner = <absolute path or $null>; Candidates = <string[]>;
+        Ambiguous = <bool, true when candidates are two or more and no unique
+        owner was found> }.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$RecordId,
+        [Parameter(Mandatory = $true)][string]$ConfigPath,
+        [Parameter(Mandatory = $true)][string[]]$SourceFiles,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Keys
+    )
+
+    $result = @{ Owner = $null; Candidates = @(); Ambiguous = $false }
+    if (-not $RecordId) { return $result }
+
+    $configFull = Resolve-CatalogPath -Path $ConfigPath
+
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($file in $SourceFiles) {
+        $entry = $Keys[$file]
+        if ($null -eq $entry) { continue }
+        if ($entry.Text.IndexOf($RecordId, [System.StringComparison]::Ordinal) -ge 0) {
+            [void]$candidates.Add($file)
+        }
+    }
+    $result.Candidates = $candidates.ToArray()
+
+    # The auth JSON owns its own resource id, even when the config also mentions
+    # it (for example inside a quota-resource-bindings list).
+    foreach ($file in $SourceFiles) {
+        $entry = $Keys[$file]
+        if ($null -eq $entry) { continue }
+        if ($entry.ResourceId -and ($entry.ResourceId -eq $RecordId)) {
+            $result.Owner = $file
+            return $result
+        }
+    }
+
+    $configEntry = $Keys[$configFull]
+    if ($null -ne $configEntry) {
+        $occurrences = [regex]::Matches($configEntry.Text, [regex]::Escape($RecordId))
+        if ($occurrences.Count -eq 1) {
+            $result.Owner = $configFull
+            return $result
+        }
+    }
+
+    if ($candidates.Count -eq 1) {
+        $result.Owner = $candidates[0]
+        return $result
+    }
+    if ($candidates.Count -ge 2) { $result.Ambiguous = $true }
+
+    return $result
+}
+
 function Get-CatalogRecordOwner {
     <#
     .SYNOPSIS
         Find the source file that owns a catalog record.
     .DESCRIPTION
-        Priority:
-          (a) an auth JSON whose root resource_id equals the record id;
-          (b) the config file, when its text contains the id exactly once;
-          (c) exactly one source file whose text contains the id;
-          (d) otherwise $null.
+        The owner, or $null when no source file owns the record uniquely. See
+        Get-CatalogRecordOwnership for the priority rules and for the candidate
+        list that distinguishes "not in use" from "ambiguous in use".
     .OUTPUTS
         Absolute path, or $null.
     #>
@@ -542,35 +613,8 @@ function Get-CatalogRecordOwner {
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Keys
     )
 
-    if (-not $RecordId) { return $null }
-
-    $configFull = Resolve-CatalogPath -Path $ConfigPath
-
-    # The auth JSON owns its own resource id, even when the config also mentions
-    # it (for example inside a quota-resource-bindings list).
-    foreach ($file in $SourceFiles) {
-        $entry = $Keys[$file]
-        if ($null -eq $entry) { continue }
-        if ($entry.ResourceId -and ($entry.ResourceId -eq $RecordId)) { return $file }
-    }
-
-    $configEntry = $Keys[$configFull]
-    if ($null -ne $configEntry) {
-        $occurrences = [regex]::Matches($configEntry.Text, [regex]::Escape($RecordId))
-        if ($occurrences.Count -eq 1) { return $configFull }
-    }
-
-    $hits = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($file in $SourceFiles) {
-        $entry = $Keys[$file]
-        if ($null -eq $entry) { continue }
-        if ($entry.Text.IndexOf($RecordId, [System.StringComparison]::Ordinal) -ge 0) {
-            [void]$hits.Add($file)
-        }
-    }
-    if ($hits.Count -eq 1) { return $hits[0] }
-
-    return $null
+    $ownership = Get-CatalogRecordOwnership -RecordId $RecordId -ConfigPath $ConfigPath -SourceFiles $SourceFiles -Keys $Keys
+    return $ownership.Owner
 }
 
 function Test-CatalogServiceRunning {

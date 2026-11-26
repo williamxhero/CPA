@@ -5,9 +5,11 @@
 
 .DESCRIPTION
     Reports drift between a record's file_seal and the seal Core would compute
-    today, and counts in-use records that are blocked or deleted. Nothing is ever
-    written: the tool only reads the catalog state, the seal key, the gate anchor
-    and the source files.
+    today, and counts in-use records that are blocked, deleted or ambiguous: an
+    id that no source file mentions is not in use and is ignored, while an id
+    that two or more source files mention with no unique owner is in use but not
+    ready for Core. Nothing is ever written: the tool only reads the catalog
+    state, the seal key, the gate anchor and the source files.
 
     Use it before and after ops\catalog-seal-repair.ps1, and from monitoring.
 
@@ -23,11 +25,14 @@
 
 .EXAMPLE
     .\ops\catalog-identity-guard.ps1
-    Exit 0 when healthy, 1 when the catalog drifted or records are blocked.
+    Exit 0 when healthy, 1 when the catalog drifted, in-use records are blocked
+    or deleted, or a record cannot be owned uniquely.
 
 .NOTES
-    Exit codes: 0 healthy, 1 drift or blocked in-use records, 2 precondition
-    failed. PowerShell 5.1, no external modules.
+    Exit codes: 0 healthy, 1 drift, blocked/deleted/ambiguous in-use records,
+    2 precondition failed. The summary always states readiness: `not ready
+    in-use records: N`, or `not_ready=0` on the healthy line. PowerShell 5.1, no
+    external modules.
 #>
 
 [CmdletBinding()]
@@ -75,14 +80,35 @@ function Invoke-CatalogIdentityGuard {
     $inUse = 0
     $blockedInUse = 0
     $deletedInUse = 0
+    $ambiguousInUse = 0
     $drifted = New-Object 'System.Collections.Generic.List[object]'
     $blockedRecords = New-Object 'System.Collections.Generic.List[object]'
+    $ambiguousRecords = New-Object 'System.Collections.Generic.List[object]'
     $driftByPath = [ordered]@{}
 
     foreach ($entry in $entries) {
         if (-not $entry.Id) { continue }
-        $owner = Get-CatalogRecordOwner -RecordId $entry.Id -ConfigPath $cfg -SourceFiles $sourceFiles -Keys $index
-        if (-not $owner -or -not $seals.ContainsKey($owner)) { continue }
+        $ownership = Get-CatalogRecordOwnership -RecordId $entry.Id -ConfigPath $cfg -SourceFiles $sourceFiles -Keys $index
+        $owner = $ownership.Owner
+
+        if (-not $owner) {
+            # No candidate means the id is not in use. Two or more candidates
+            # with no unique owner means it is in use, but Core cannot decide
+            # which file it belongs to, so the record is already not ready.
+            if ($ownership.Ambiguous) {
+                $inUse++
+                $ambiguousInUse++
+                $record = $entry.Record
+                [void]$ambiguousRecords.Add([pscustomobject]@{
+                        Id         = $entry.Id
+                        Kind       = [string](Get-CatalogValue -Object $record -Name 'kind' -Default '')
+                        Family     = [string](Get-CatalogValue -Object $record -Name 'family' -Default '')
+                        Candidates = @($ownership.Candidates)
+                    })
+            }
+            continue
+        }
+        if (-not $seals.ContainsKey($owner)) { continue }
 
         $inUse++
         $record = $entry.Record
@@ -112,14 +138,23 @@ function Invoke-CatalogIdentityGuard {
         }
     }
 
-    $unhealthy = ($drifted.Count -gt 0) -or ($blockedInUse -gt 0) -or ($deletedInUse -gt 0)
+    $notReady = $ambiguousInUse + $blockedInUse + $deletedInUse + $drifted.Count
+    $unhealthy = ($notReady -gt 0)
 
     if (-not $unhealthy) {
-        Write-CatalogReport ("catalog identity healthy: in_use=$inUse source_files=$($sourceFiles.Count) drift=0 blocked_in_use=0 deleted_in_use=0")
+        Write-CatalogReport ("catalog identity healthy: in_use=$inUse source_files=$($sourceFiles.Count) drift=0 blocked_in_use=0 deleted_in_use=0 ambiguous_in_use=0 not_ready=0")
         return 0
     }
 
-    Write-CatalogReport "catalog identity drift detected"
+    # The header says what was actually found: drift is only one reason a
+    # catalog can be not ready, and ambiguous in-use records have no seal to
+    # compare, so they never produce drift lines.
+    if ($drifted.Count -gt 0) {
+        Write-CatalogReport "catalog identity drift detected"
+    }
+    else {
+        Write-CatalogReport "catalog identity not ready"
+    }
     Write-CatalogReport "catalog: $catalogPath"
     Write-CatalogReport "auth directory: $authDirPath"
     Write-CatalogReport "source files sealed: $($sourceFiles.Count)"
@@ -148,8 +183,15 @@ function Invoke-CatalogIdentityGuard {
     if ($deletedInUse -gt 0) {
         Write-CatalogReport "deleted in-use records: $deletedInUse"
     }
+    if ($ambiguousInUse -gt 0) {
+        Write-CatalogReport "ambiguous in-use records: $ambiguousInUse"
+    }
+    foreach ($item in $ambiguousRecords) {
+        Write-CatalogReport "  ambiguous: $($item.Id) $($item.Kind) $($item.Family) candidates=$($item.Candidates -join ',')"
+    }
 
-    Write-CatalogReport ("summary: in_use=$inUse drift=$($drifted.Count) blocked_in_use=$blockedInUse deleted_in_use=$deletedInUse exit=1")
+    Write-CatalogReport "not ready in-use records: $notReady"
+    Write-CatalogReport ("summary: in_use=$inUse drift=$($drifted.Count) blocked_in_use=$blockedInUse deleted_in_use=$deletedInUse ambiguous_in_use=$ambiguousInUse not_ready=$notReady exit=1")
     return 1
 }
 

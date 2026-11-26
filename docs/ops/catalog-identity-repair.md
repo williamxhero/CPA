@@ -7,7 +7,7 @@
 
 ## 1. 症状
 
-- 付费接入管理页的每一行，余额列都没有金额：只有占位符，或者“资源身份关联未验证”一类的措辞。
+- 付费接入管理页的每一行，余额列都没有金额：只有占位符，或者“未验证资源身份关联”一类的措辞。
 - 没有错误提示，没有失败请求，凭证也不出现在认证阻断里。
 - 同一张表里的接入名称、模型、用量记录通常都还在，所以看起来“面板只是读不到余额”，而不是“接入坏了”。
 - 一次性出现，不分接入：连昨天还有读数的接入也一起变空。
@@ -19,10 +19,10 @@
 | 判据 | 资源身份阻断 | 余额真为零／额度已用尽 |
 | --- | --- | --- |
 | 余额列范围 | 整表为空，所有付费接入都读不到 | 通常只缺个别接入，其余仍有读数 |
-| 单元格内容 | 占位符，或“资源身份关联未验证” | 金额，或明确的耗尽读数 |
+| 单元格内容 | 占位符，或“未验证资源身份关联” | 金额，或明确的耗尽读数 |
 | 调度表现 | 接入按 readiness 报不可用；不产生耗尽类暂停 | 相应凭证自动暂停 |
-| 守卫退出码 | `exit=1`，输出含 `drifted records:`、`blocked in-use records:` | `exit=0`，输出 `catalog identity healthy: ...` |
-| 额度复查 | 复查也取不到数，因为没有绑定可查 | 复查会命中上游，只是结果没钱 |
+| 守卫退出码 | `exit=1`，输出含 `not ready in-use records:`（非零）、`drifted records:`、`blocked in-use records:` | `exit=0`，输出 `catalog identity healthy: ...` 且末尾 `not_ready=0` |
+| 额度复查 | 复查也取不到数，因为没有宿主签发绑定可查 | 复查会命中上游，只是结果没钱 |
 | 时间线 | 刚做过部署、回滚、同步或恢复，或有人手工动过 `config.yaml`／`auths\*.json` | 上游确实欠费 |
 
 守卫是只读的，服务在跑也能随时跑。
@@ -85,7 +85,8 @@ blocked in-use records: 3
   blocked: a1000000-0000-4000-8000-00000000000b provider openai-compatibility -> <仓库根>\runtime\CPA-Core\config.yaml
   blocked: a1000000-0000-4000-8000-00000000000c credential codex -> <仓库根>\runtime\CPA-Core\auths\example-credential.json
 deleted in-use records: 1
-summary: in_use=3 drift=3 blocked_in_use=3 deleted_in_use=1 exit=1
+not ready in-use records: 7
+summary: in_use=3 drift=3 blocked_in_use=3 deleted_in_use=1 ambiguous_in_use=0 not_ready=7 exit=1
 ```
 
 `$LASTEXITCODE` 应为 `1`。记录数、ID、密封前缀都以现场为准（上面 `recorded=` 后的值是旧封的前 12 位，干跑样本里取的占位值，现场各不相同）；判断只看三点：`drift:` 行指向的是哪个文件、`blocked in-use records:` 是否非零、`summary:` 末尾是否 `exit=1`。
@@ -93,7 +94,7 @@ summary: in_use=3 drift=3 blocked_in_use=3 deleted_in_use=1 exit=1
 健康态的对照输出只有一行，退出码 `0`：
 
 ```text
-catalog identity healthy: in_use=3 source_files=2 drift=0 blocked_in_use=0 deleted_in_use=0
+catalog identity healthy: in_use=3 source_files=2 drift=0 blocked_in_use=0 deleted_in_use=0 ambiguous_in_use=0 not_ready=0
 ```
 
 ### 步骤 3：停 Core 服务
@@ -135,7 +136,7 @@ summary: mode=dry-run records=4 to_patch=3 unchanged=1 unresolved=1 writes=0
 
 退出码 `0`。干跑不写任何文件（`writes=0`）。
 
-`unresolved` 行是找不到归属源文件的记录：任何源文件里都没有它的 id，工具永远不碰它们，也不可能由修复恢复。它们不在使用中，不影响余额读取，不需要处理。
+`unresolved` 行是找不到唯一归属源文件的记录：任何源文件里都没有它的 id，或多份源文件都提到它而无法唯一归属；工具永远不碰它们，也不可能由修复恢复。前者不在使用中，后者是面板 `未验证资源身份关联` 在目录里的对应状态，两者都不要用修复去改。
 
 ### 步骤 5：执行修复
 
@@ -187,7 +188,7 @@ powershell -NoProfile -File ops\catalog-identity-guard.ps1
 前两条应看到 `Running`，最后一条应只输出这一行并以 `0` 退出：
 
 ```text
-catalog identity healthy: in_use=3 source_files=2 drift=0 blocked_in_use=0 deleted_in_use=0
+catalog identity healthy: in_use=3 source_files=2 drift=0 blocked_in_use=0 deleted_in_use=0 ambiguous_in_use=0 not_ready=0
 ```
 
 ### 步骤 7：核对部署日志里的守卫结论
@@ -206,7 +207,7 @@ catalog identity healthy: in_use=3 source_files=2 drift=0 blocked_in_use=0 delet
 2026-11-26T07:51:22.1234567Z command: "<...>\powershell.exe" -NoProfile -File "<仓库根>\ops\catalog-identity-guard.ps1" -ConfigPath "<仓库根>\runtime\CPA-Core\config.yaml"
 2026-11-26T07:51:22.1234567Z exit code: 0
 2026-11-26T07:51:22.1234567Z output:
-catalog identity healthy: in_use=3 source_files=2 drift=0 blocked_in_use=0 deleted_in_use=0
+catalog identity healthy: in_use=3 source_files=2 drift=0 blocked_in_use=0 deleted_in_use=0 ambiguous_in_use=0 not_ready=0
 2026-11-26T07:51:30.7654321Z end catalog identity guard
 ```
 
@@ -237,7 +238,7 @@ powershell -NoProfile -File ops\catalog-identity-guard.ps1 -ConfigPath runtime\C
 | 工具 | `0` | `1` | `2` |
 | --- | --- | --- | --- |
 | `ops\catalog-seal-repair.ps1` | 完成（干跑也算完成） | 写回后的自检失败 | 前置条件不满足，未写盘 |
-| `ops\catalog-identity-guard.ps1` | 健康 | 有漂移，或有在用记录被标 `blocked`／`deleted` | 前置条件不满足（含缺闸门锚点） |
+| `ops\catalog-identity-guard.ps1` | 健康 | 有漂移，或有在用记录被标 `blocked`／`deleted`，或有记录无法唯一归属（`ambiguous`） | 前置条件不满足（含缺闸门锚点） |
 
 ### 前置条件失败对照
 

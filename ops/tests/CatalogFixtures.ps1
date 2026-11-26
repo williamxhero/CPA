@@ -60,22 +60,25 @@ function New-CatalogFixture {
     .PARAMETER Variant
         Drifted (default) stale seals and blocked records; Healthy correct seals;
         Blocked correct seals but blocked records; Deleted correct seals but a
-        deleted in-use record.
+        deleted in-use record; Ambiguous one id that the config mentions twice
+        and a second auth JSON also mentions, so no source file owns it uniquely.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$Root,
-        [ValidateSet('Drifted', 'Healthy', 'Blocked', 'Deleted')][string]$Variant = 'Drifted',
+        [ValidateSet('Drifted', 'Healthy', 'Blocked', 'Deleted', 'Ambiguous')][string]$Variant = 'Drifted',
         [switch]$OmitStateGateFloor,
         [switch]$OmitGateAnchor,
         [switch]$OmitSealKey
     )
 
     $ids = [pscustomobject]@{
-        ProviderA  = 'a1000000-0000-4000-8000-00000000000a'
-        ProviderB  = 'a1000000-0000-4000-8000-00000000000b'
-        Credential = 'a1000000-0000-4000-8000-00000000000c'
-        Orphan     = 'a1000000-0000-4000-8000-0000000000ff'
+        ProviderA      = 'a1000000-0000-4000-8000-00000000000a'
+        ProviderB      = 'a1000000-0000-4000-8000-00000000000b'
+        Credential     = 'a1000000-0000-4000-8000-00000000000c'
+        Ambiguous      = 'a1000000-0000-4000-8000-0000000000d1'
+        AmbiguousOwner = 'a1000000-0000-4000-8000-0000000000d2'
+        Orphan         = 'a1000000-0000-4000-8000-0000000000ff'
     }
 
     $authDir = Join-Path $Root 'auths'
@@ -87,6 +90,20 @@ function New-CatalogFixture {
     }
 
     $configPath = Join-Path $Root 'config.yaml'
+    $extraProviders = ''
+    if ($Variant -eq 'Ambiguous') {
+        $extraProviders = @"
+    - name: fixture-gamma
+      type: codex
+      keys:
+        - api-key: fake-gamma-key
+          resource-id: $($ids.AmbiguousOwner)
+      quota-resource-bindings:
+        - resource-id: $($ids.Ambiguous)
+        - resource-id: $($ids.Ambiguous)
+"@
+    }
+
     $configText = @"
 config-version: 1
 resource-catalog:
@@ -107,6 +124,7 @@ providers:
           resource-id: $($ids.ProviderB)
       quota-resource-bindings:
         - resource-id: $($ids.Credential)
+$extraProviders
 "@
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($configPath, ($configText -replace "`r`n", "`n"), $utf8)
@@ -114,6 +132,16 @@ providers:
     $authFile = Join-Path $authDir 'fixture-credential.json'
     $authText = '{"type":"codex","api-key":"fake-credential-key","resource_id":"' + $ids.Credential + '"}'
     [System.IO.File]::WriteAllText($authFile, $authText, $utf8)
+
+    # The ambiguous variant mentions one id twice in the config and once more in
+    # a second auth JSON whose root resource_id is a different id, so the id is
+    # in use (two source files) but no source file owns it uniquely.
+    $ambiguousAuthFile = $null
+    if ($Variant -eq 'Ambiguous') {
+        $ambiguousAuthFile = Join-Path $authDir 'fixture-ambiguous.json'
+        $ambiguousAuthText = '{"type":"codex","api-key":"fake-ambiguous-key","resource_id":"' + $ids.AmbiguousOwner + '","quota_resources":[{"resource_id":"' + $ids.Ambiguous + '"}]}'
+        [System.IO.File]::WriteAllText($ambiguousAuthFile, $ambiguousAuthText, $utf8)
+    }
 
     $keyPath = Join-Path $stateDir 'seal.key'
     $key = New-FixtureSealKey
@@ -162,9 +190,19 @@ providers:
             $records[$ids.Credential] = New-FixtureRecord -Id $ids.Credential -FileSeal $authSeal -Kind 'credential' -Family 'codex'
             $records[$ids.Orphan] = New-FixtureRecord -Id $ids.Orphan -FileSeal $staleSeal -Kind 'provider' -Family 'codex' -Blocked $true -Deleted $true
         }
+        'Ambiguous' {
+            $records[$ids.ProviderA] = New-FixtureRecord -Id $ids.ProviderA -FileSeal $configSeal -Kind 'provider' -Family 'codex'
+            $records[$ids.ProviderB] = New-FixtureRecord -Id $ids.ProviderB -FileSeal $configSeal -Kind 'provider' -Family 'openai-compatibility'
+            $records[$ids.Credential] = New-FixtureRecord -Id $ids.Credential -FileSeal $authSeal -Kind 'credential' -Family 'codex'
+            # Sealed with the stale seal on purpose: the guard must never compare
+            # a seal for a record it cannot assign to one file.
+            $records[$ids.Ambiguous] = New-FixtureRecord -Id $ids.Ambiguous -FileSeal $staleSeal -Kind 'provider' -Family 'codex'
+            $records[$ids.Orphan] = New-FixtureRecord -Id $ids.Orphan -FileSeal $staleSeal -Kind 'provider' -Family 'codex' -Blocked $true -Deleted $true
+        }
     }
 
     $sourceFiles = @($configPath, $authFile)
+    if ($ambiguousAuthFile) { $sourceFiles = @($configPath, $authFile, $ambiguousAuthFile) }
     $state = [ordered]@{
         gates                = [ordered]@{
             native_refreshes = @([ordered]@{ revision = 128; slots = @() })
@@ -182,22 +220,23 @@ providers:
     Write-CatalogState -Path $catalogPath -State $state
 
     return [pscustomobject]@{
-        Root           = $Root
-        Variant        = $Variant
-        ConfigPath     = $configPath
-        AuthDir        = $authDir
-        AuthFile       = $authFile
-        StateDir       = $stateDir
-        CatalogPath    = $catalogPath
-        SealKeyPath    = $keyPath
-        GateFloorPath  = $gateFloorPath
-        GateAnchorPath = $gateAnchorPath
-        BackupRoot     = (Join-Path $Root '.catalog-backups')
-        Key            = $key
-        Ids            = $ids
-        ConfigSeal     = $configSeal
-        AuthSeal       = $authSeal
-        StaleSeal      = $staleSeal
+        Root              = $Root
+        Variant           = $Variant
+        ConfigPath        = $configPath
+        AuthDir           = $authDir
+        AuthFile          = $authFile
+        AmbiguousAuthFile = $ambiguousAuthFile
+        StateDir          = $stateDir
+        CatalogPath       = $catalogPath
+        SealKeyPath       = $keyPath
+        GateFloorPath     = $gateFloorPath
+        GateAnchorPath    = $gateAnchorPath
+        BackupRoot        = (Join-Path $Root '.catalog-backups')
+        Key               = $key
+        Ids               = $ids
+        ConfigSeal        = $configSeal
+        AuthSeal          = $authSeal
+        StaleSeal         = $staleSeal
     }
 }
 

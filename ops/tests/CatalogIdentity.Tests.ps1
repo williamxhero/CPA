@@ -389,7 +389,50 @@ Describe 'catalog-identity-guard' {
         $fx = New-CatalogFixture -Root $script:guardRoot -Variant Deleted
         $output = @(. $script:guardScript -ConfigPath $fx.ConfigPath -AuthDir $fx.AuthDir)
         $output[-1] | Should Be 1
-        (Get-ReportText -Lines $script:guardReport) | Should Match 'deleted in-use records: 1'
+        $text = Get-ReportText -Lines $script:guardReport
+        $text | Should Match 'deleted in-use records: 1'
+        $text | Should Match 'not ready in-use records: 1'
+    }
+
+    It 'counts an ambiguous in-use record, prints it and exits 1' {
+        $fx = New-CatalogFixture -Root $script:guardRoot -Variant Ambiguous
+        $before = Get-TreeFingerprint -Root $fx.Root
+
+        $output = @(. $script:guardScript -ConfigPath $fx.ConfigPath -AuthDir $fx.AuthDir)
+        $output[-1] | Should Be 1
+
+        $text = Get-ReportText -Lines $script:guardReport
+        $text | Should Match 'catalog identity not ready'
+        $text | Should Match 'ambiguous in-use records: 1'
+        $text | Should Match ([regex]::Escape('ambiguous: ' + $fx.Ids.Ambiguous))
+        $text | Should Match ([regex]::Escape($fx.ConfigPath))
+        $text | Should Match ([regex]::Escape($fx.AmbiguousAuthFile))
+        $text | Should Match 'not ready in-use records: 1'
+        $text | Should Match 'not_ready=1'
+
+        # The stale-sealed, blocked and deleted record whose id no source file
+        # mentions must not leak into any counter. Nor may the ambiguous record
+        # be reported as drift: the guard has no seal to compare it against.
+        $text | Should Not Match 'blocked in-use records:'
+        $text | Should Not Match 'deleted in-use records:'
+        $text | Should Not Match 'drift: '
+        (Get-TreeFingerprint -Root $fx.Root) | Should Be $before
+    }
+
+    It 'ignores a record whose id appears in no source file and stays healthy' {
+        $fx = New-CatalogFixture -Root $script:guardRoot -Variant Healthy
+
+        # The fixture's Orphan record is blocked, deleted and stale sealed, but no
+        # source file mentions its id, so it is not in use and must be ignored.
+        $output = @(. $script:guardScript -ConfigPath $fx.ConfigPath -AuthDir $fx.AuthDir)
+        $output[-1] | Should Be 0
+
+        $text = Get-ReportText -Lines $script:guardReport
+        $text | Should Match 'catalog identity healthy'
+        $text | Should Match 'in_use=3'
+        $text | Should Match 'not_ready=0'
+        $text | Should Not Match 'ambiguous in-use records:'
+        $text | Should Not Match ([regex]::Escape($fx.Ids.Orphan))
     }
 
     It 'fails with exit code 2 when the gate floor ledger inside the state directory is missing' {
