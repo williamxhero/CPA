@@ -5,6 +5,7 @@ param(
     [ValidatePattern('^([0-9a-fA-F]{64})?$')][string]$ExpectedSHA256 = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'lib\CatalogGuardHook.ps1')
 $opsRoot = Join-Path $Root 'ops\local-core-redeploy-20261107'
 $runtimeRoot = Join-Path $Root 'runtime\CPA-Core'
 $liveBinary = Join-Path $runtimeRoot 'app\cli-proxy-api.exe'
@@ -141,6 +142,24 @@ try {
     $deployedHash = (Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash
     if ($deployedHash -ne $sourceHash) { throw "Deployed hash mismatch: $deployedHash" }
     Start-CPAStack
+    # Post-start catalog identity check: read-only, appended to this deploy log,
+    # and a non-zero result must not change this deploy's own result.
+    $catalogGuardExit = $null
+    try {
+        $catalogGuardExit = Invoke-CatalogGuardAfterStart -RepoRoot $Root -LogPath $logPath -ConfigPath (Join-Path $runtimeRoot 'config.yaml')
+    } catch {
+        Write-Log "WARN: catalog identity guard hook failed: $($_.Exception.Message)"
+    }
+    if ($null -eq $catalogGuardExit) {
+        $catalogGuardWarning = 'WARN: catalog identity guard could not run; see {0}' -f $logPath
+        Write-Log $catalogGuardWarning
+        Write-Warning $catalogGuardWarning
+    }
+    elseif ($catalogGuardExit -ne 0) {
+        $catalogGuardWarning = 'WARN: catalog identity guard exit={0}; see {1}' -f $catalogGuardExit, $logPath
+        Write-Log $catalogGuardWarning
+        Write-Warning $catalogGuardWarning
+    }
     Write-Log "SUCCESS: CPA-Core deployed source=$source hash=$deployedHash"
     [pscustomobject]@{ Success=$true; Source=$source; Live=$live; Hash=$deployedHash; Backup=$backupRoot; Services=$startOrder; Time=(Get-Date -Format o) } | ConvertTo-Json | Set-Content -LiteralPath $resultPath -Encoding UTF8
 } catch {
