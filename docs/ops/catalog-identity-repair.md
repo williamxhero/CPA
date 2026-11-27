@@ -41,7 +41,15 @@
 
 ## 4. 恢复步骤
 
-恢复工具默认干跑，写盘要先停服务。按顺序执行，每步比对“应看到”。
+### 可恢复维护窗口（实际执行方式）
+
+从仓库根目录运行 `powershell -NoProfile -File ops\repair-catalog-identity-window.ps1`，默认只预演，不写盘、不停服务。经批准后加 `-Apply`：先在 `.catalog-repair-windows` 下备份目录状态、闸门锚点、配置和 `auths` 下的 JSON，再按 `LocalCPAManagerPlus` → `CPAUsageKeeper` → `LocalCPA` 停服务，执行修复，按 Core → Keeper → Manager 启动，待就绪后运行守卫。
+
+**这个窗口也会停止 Manager 和 Keeper，不是只停 Core。** 窗口内失败会自动尝试还原目录状态和闸门锚点并重新启动服务，结果记在备份目录的 `window.json`。配置和 `auths` 只备份，不由脚本改写或自动还原。脚本没有从已有备份恢复的模式；事后恢复只能按 §5 手工复制原文件（窗口备份的目录状态在 `state\` 下，闸门锚点在备份根目录）。
+
+### 手工修复
+
+以下是单独运行修复工具的手工流程。工具默认干跑，写盘要先停服务。按顺序执行，每步比对“应看到”。
 
 ### 步骤 1：确认服务状态
 
