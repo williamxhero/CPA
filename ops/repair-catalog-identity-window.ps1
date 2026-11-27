@@ -577,7 +577,6 @@ function Invoke-CatalogIdentityWindow {
     $mode = 'dry-run'
     if ($Apply) { $mode = 'apply' }
 
-    # a. preflight: context, gate anchor, resolvable services, the plan.
     $context = Resolve-CatalogContext -ConfigPath $ConfigPath -StateDir $StateDir -AuthDir $AuthDir
     if (-not $context.Ok) {
         Write-CatalogReport $context.Message
@@ -625,7 +624,6 @@ function Invoke-CatalogIdentityWindow {
     $statesBefore = Get-CpaWindowServiceStates -Names $serviceNames
     $listenerPorts = @(8317, 8318, 18317)
 
-    # b. backup
     $backup = $null
     try {
         $backup = New-CpaWindowBackup -Context $context -BackupRoot $backupRootPath
@@ -641,7 +639,6 @@ function Invoke-CatalogIdentityWindow {
     $repairResult = $null
     $guardResult = $null
 
-    # c. stop Manager -> Keeper -> Core, then wait for the listeners to drain
     try {
         foreach ($name in @(Get-CpaStackServiceOrder -Action 'stop')) {
             [void](Invoke-CpaStackServiceAction -Name $name -Action 'stop')
@@ -659,7 +656,6 @@ function Invoke-CatalogIdentityWindow {
     }
     if ($failure) { Write-CatalogReport "step stop failed: $($failure.Message)" }
 
-    # d. apply the repair through the existing tool
     if (-not $failure) {
         try {
             $repairResult = Invoke-CpaWindowRepair -ConfigPath $context.ConfigPath `
@@ -684,7 +680,6 @@ function Invoke-CatalogIdentityWindow {
         if ($failure) { Write-CatalogReport "step repair failed: $($failure.Message)" }
     }
 
-    # e. start Core -> Keeper -> Manager, then poll readiness
     if (-not $failure) {
         try {
             foreach ($name in @(Get-CpaStackServiceOrder -Action 'start')) {
@@ -704,7 +699,6 @@ function Invoke-CatalogIdentityWindow {
         if ($failure) { Write-CatalogReport "step start failed: $($failure.Message)" }
     }
 
-    # f. verify with the read-only guard
     if (-not $failure) {
         try {
             $guardResult = Invoke-CpaWindowGuard -ConfigPath $context.ConfigPath -StateDir $context.StateDir -AuthDir $context.AuthDir
@@ -726,7 +720,6 @@ function Invoke-CatalogIdentityWindow {
         if ($failure) { Write-CatalogReport "step guard failed: $($failure.Message)" }
     }
 
-    # g. success
     if (-not $failure) {
         $statesAfter = Get-CpaWindowServiceStates -Names $serviceNames
         $record = New-CpaWindowRecord -Mode $mode -Context $context -Plan $plan `

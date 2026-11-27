@@ -131,12 +131,7 @@ function Invoke-CatalogIdentityGuard {
 
         if ($recordSeal -ne $seals[$owner]) {
             [void]$notReadyIds.Add($entry.Id)
-            [void]$drifted.Add([pscustomobject]@{
-                Id          = $entry.Id
-                Owner       = $owner
-                RecordSeal  = $recordSeal
-                CurrentSeal = $seals[$owner]
-            })
+            [void]$drifted.Add([pscustomobject]@{ Id = $entry.Id; Owner = $owner })
             if (-not $driftByPath.Contains($owner)) {
                 $driftByPath[$owner] = @{ Recorded = $recordSeal; Current = $seals[$owner]; Records = 0 }
             }
@@ -145,16 +140,11 @@ function Invoke-CatalogIdentityGuard {
     }
 
     $notReady = $notReadyIds.Count
-    $unhealthy = ($notReady -gt 0)
-
-    if (-not $unhealthy) {
+    if ($notReady -eq 0) {
         Write-CatalogReport ("catalog identity healthy: in_use=$inUse source_files=$($sourceFiles.Count) drift=0 blocked_in_use=0 deleted_in_use=0 ambiguous_in_use=0 not_ready=0")
         return 0
     }
 
-    # The header says what was actually found: drift is only one reason a
-    # catalog can be not ready, and ambiguous in-use records have no seal to
-    # compare, so they never produce drift lines.
     if ($drifted.Count -gt 0) {
         Write-CatalogReport "catalog identity drift detected"
     }
