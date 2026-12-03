@@ -7,9 +7,10 @@ powershell -File ops\check-fork-requirements.ps1 -RepoPath CPA-Core-ex
 powershell -File ops\check-fork-requirements.ps1 -RepoPath all -Render
 powershell -File ops\check-fork-requirements.ps1 -SelfTest
 powershell -File ops\check-fork-requirements.ps1 -RepoPath all -Json
+powershell -File ops\check-fork-requirements.ps1 -RepoPath D:\worktrees\CPA-Core-ex -HubPath D:\workspace\CPA
 ```
 
-退出码：`0` 全部通过；`1` 至少一项检查失败；`2` 缺少参数。`-Render` 先重写 `REQUIREMENTS.md`，再跑同一套检查。普通检查要求 `REQUIREMENTS.md` 存在且与 JSON 渲染结果逐字节一致（统一按 LF 比较），过期即失败。
+退出码：`0` 全部通过；`1` 至少一项检查失败；`2` 缺少参数或 `all` 在 `-HubPath` 下找不到子库。`-Render` 先重写 `REQUIREMENTS.md`，再跑同一套检查。普通检查要求 `REQUIREMENTS.md` 存在且与 JSON 渲染结果逐字节一致（统一按 LF 比较），过期即失败。
 
 ## 1. 顶层结构
 
@@ -47,7 +48,7 @@ powershell -File ops\check-fork-requirements.ps1 -RepoPath all -Json
 | `priority` | string | 是 | `P0`、`P1` 或 `P2`。退役条目也保留原优先级。 |
 | `contract` | string | 是 | 行为契约：合并上游后必须仍然成立的可观察结果。写结论，不写实现步骤。 |
 | `surface` | string[] | 是 | 公开入口或模块边界，例如 HTTP 路由、CLI 子命令、导出函数、前端页面。用于合并前评估爆炸半径。 |
-| `files` | string[] | 是 | 保护文件（仓库相对路径）。L1 只检查存在；文件被上游整块删除时立即失败。退役条目可省略实际检查。 |
+| `files` | string[] | 是 | 保护文件（仓库相对路径；仅 CORE-15 有 `hub:` 例外）。L1 只检查文件存在；退役条目可省略实际检查。 |
 | `tests` | string[] | 是 | 映射测试节点。P0/P1 至少一条；P2 可以为空，但必须在 `notes` 写明 `manual:` 理由。 |
 | `forbid` | string[] | 是 | 反回退正则（.NET 正则），表示上游原形态或已删除形态。命中说明需求可能被回退。 |
 | `guard` | object | 是 | 守卫证明。L1 只校验它是对象，并渲染 `guard.verified` 状态；revert-proof 证据写在这里。 |
@@ -69,7 +70,7 @@ powershell -File ops\check-fork-requirements.ps1 -RepoPath all -Json
 
 ## 3. `tests` 节点写法
 
-测试节点固定为两段，用 `::` 分隔。L1 用文本搜索确认节点存在，不执行测试。
+测试节点固定为 `<路径>::<节点>`，以第一个 `::` 分隔。L1 只检查源码声明，不执行测试。`tests`/`files` 的路径默认相对 `-RepoPath`（可带 `./`）；不接受绝对路径、`..`、链接/reparse point、嵌套仓库或任意跨库路径。唯一跨库例外见下文。
 
 ### Go
 
@@ -79,7 +80,7 @@ powershell -File ops\check-fork-requirements.ps1 -RepoPath all -Json
 internal/credentialassociation::TestSelectedCredentialWins
 ```
 
-- 包路径是仓库相对目录，可带 `./`；L1 在该目录的 `*_test.go` 中搜索 `func <TestName>(`（允许 `func` 与函数名之间有空白）。
+- 包路径是仓库相对目录，可带 `./`，根包写 `.`；L1 在该目录的 `*_test.go` 中匹配 `func <TestName>(` 声明行。
 - `TestName` 必须与源码中的函数名完全一致；表驱动子测试不单独登记，登记父测试函数。
 - 带有构建标签（`//go:build`）的测试也算存在；L1 不判断标签是否能在当前平台编译，这是 L2 的职责。
 
@@ -91,20 +92,46 @@ web/src/features/quota/QuotaPage.test.tsx::QuotaPage > renders the fork window l
 web/src/routes/accessNavigation.test.ts::accessNavigation > keeps the fork grouping
 ```
 
-- 文件路径是仓库相对路径，必须以 `.ts`、`.tsx`、`.js`、`.jsx`、`.mjs`、`.cjs` 或 `.vue` 结尾，或测试描述中包含 ` > `。
-- L1 取 ` > ` 后的最后一段作为测试名，在文件中搜索 `it('<name>'`、`it("<name>"`、`test('<name>'` 或 `test("<name>"`。
-- `describe` 只用于阅读和报告，不参与搜索；嵌套描述用 ` > ` 连接，最后一段必须是测试名。
+- 文件路径必须以 `.ts`、`.tsx`、`.js`、`.jsx`、`.mjs`、`.cjs` 或 `.vue` 结尾。顶层节点可只写 `<test>`；套件内节点必须写完整且区分大小写的 `describe > … > test` 路径，` > ` 是分隔符，不用于标题。给定路径在该文件中必须唯一。
+- 支持每行开头的直接 `describe('suite', () => { … })`（也可用无参 `function () { … }`，均可 `async`），以及 `it('case', …)` / `test('case', …)`。标题用单引号或双引号，不用转义或模板字符串；允许直接嵌套的同形 `describe`。普通注释、字符串及其他代码块中的同名文本不替代对应节点。
+- `.skip`、`.only`、测试上的 `.todo` 仍可定位**源码声明**，不是运行证据。动态名称、`.each`、条件/包装注册和需要完整 JS/TS/JSX 解析的写法不保证识别；L1 不展开这些用例，无法确认的映射报缺失/不支持，不从别的 suite 借节点。
+
+### Python unittest 与 PowerShell
+
+```text
+ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_rollback_restores_hash_and_records_result
+ops/tests/Example.Tests.ps1::pester:restores the old binary
+ops/tests/refresh-qwen-quota.test.ps1::case:BudgetMaximum
+```
+
+- `unittest:` 指向 `.py` 文件内顶层 `class Name(unittest.TestCase):`（单行类头）下直接以空格缩进的 `def test…(...)`；不解析别名、继承、动态装饰或模块导入。
+- `pester:` 指向 `.Tests.ps1` 内唯一的 `It 'literal title' { … }`（也可用无插值双引号）。用 PowerShell 源码解析器找命令，不加载脚本、不导入 Pester，也不做实际收集。
+- `case:` 指向独立 `.test.ps1` 脚本的顶层 `param` 中 `$Case` 的 `[ValidateSet(...)]` 字面量选项。Qwen 各选项仍需按实际 `-Case` 参数执行并核对结果，不以出现选项名或脚本退出代替该 case 的执行证据。
+
+### CORE-15 跨库锚点
+
+```text
+files: hub:ops/deploy-local-cpa-core.ps1
+files: hub:ops/tests/DeployLocalCpaCore.Tests.ps1
+tests: hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:<It 标题>
+```
+
+仅 `CORE-15` 可使用这两个精确路径；`tests` 只允许上述 Pester 文件和 `pester:` 节点。Pester 路径是后续 CORE-15 测试的约定，本 ticket 不新增部署测试。`hub:` 默认在 checker 所在的可信主库 checkout 下解析；可通过 `-HubPath <可信主库路径>` 显式指定，不依据 `-RepoPath` 的相邻目录猜测。测试标记同样必须位于主库被映射的测试文件。`forbid` 只扫描被检查的子库，不跟随 `hub:`。
 
 ### `fork-requirement` 标记
 
-每个被映射的测试文件内必须有一行（Go 注释或前端注释均可）：
+每个被映射的测试文件内必须有一行，使用对应语言注释：
 
 ```go
 // fork-requirement: CORE-06
 ```
 
 ```ts
-/* fork-requirement: OCODE-09 */
+/* fork-requirement: CPAMP-15 */
+```
+
+```text
+# fork-requirement: OCODE-13
 ```
 
 标记按 ID 精确匹配；`CORE-06` 不会匹配 `CORE-060`。同一个文件映射多条需求时，每条 ID 各写一个标记。标记可以放在文件头或测试函数上方，位置不限。L1 只要求“映射测试文件内存在标记”，不要求标记紧挨测试函数。
@@ -130,7 +157,7 @@ web/src/routes/accessNavigation.test.ts::accessNavigation > keeps the fork group
 - 不要写会匹配注册表自身的模式：校验器已排除 `docs/fork/requirements.json` 和 `docs/fork/REQUIREMENTS.md`，但其他 fork 文档仍会被扫描。
 - 表格型回退必须靠 `forbid` 兜底：上游把 fork 加的那几行整块覆盖时，行为测试可能随表一起消失，静态模式仍能命中。
 - 在役 P0 至少 1 条有效且非空的 `forbid`；退役 P0 可用空数组。`forbid` 字段仍必填。
-- 正则使用 .NET 语法；无效正则会作为该需求的失败报出。扫描范围是 `git ls-files` 跟踪的文件（非 git 夹具则递归现有文件），跳过 `.git`、`node_modules` 和常见二进制扩展名。命中报告仓库相对路径与行号。
+- 正则使用 .NET 语法；无效正则会作为该需求的失败报出。扫描范围是本仓 `git ls-files` 跟踪且存在的文本文件（非 Git 夹具则递归现有文件），不跟随 reparse point 或嵌套仓库，跳过 `.git`、`node_modules` 和常见二进制扩展名。命中报告仓库相对路径与行号。
 
 ## 5. `retired` 怎么标
 
@@ -164,15 +191,8 @@ L1 的定位是合并后 30 秒内回答“注册表指向的测试和文件还�
 
 - `go test -list` 需要先编译包，还要处理 CGO、构建标签、平台专属文件、缺失的环境变量和测试 `init` 副作用；任一条件不满足，L1 就会把环境问题误报成需求回退。
 - 测试文件被上游整块覆盖时，源码中的函数已经消失，grep 能立即发现；`go test -list` 可能在编译失败时给出无法归因到需求 ID 的错误。
-- 前端测试没有统一的 `test -list` 命令；文本搜索是唯一跨 Go/TS 的一致做法。
-- L1 只证明“节点存在且带标记”，不证明“测试会红”。后者由 L2 全量测试和 L3 revert-proof 负责。
-
-grep 的已知局限（必须在评审时接受）：
-
-- 只按字面函数名/测试名搜索，重命名测试会失败，这是有意的（注册表也必须更新）。
-- 不解析构建标签；跨平台专属测试可能“存在但当前平台不跑”，由 L2 报告。
-- 前端只识别 `it('...')`、`it("...")`、`test('...')`、`test("...")` 四种直接调用；变量拼接、模板字符串或自定义包装器不会被识别，应改成字面量测试名或另建可搜索节点。
-- `forbid` 只扫描文本文件，跳过二进制和 `.git`/`node_modules`；大仓库的扫描时间取决于跟踪文件数量，后续 L1 运行器可缓存或并行化，但不能缩减检查项。
+- L1 只检查约定范围内的源码声明与标记；不解析构建标签、不保证测试被运行，也不证明守卫在回退后会变红（后者由 L3 revert-proof 证明）。
+- **交接给 #125（L2）**：必须用实际执行证据逐一对账注册表映射的节点（包括跨库 Pester 与每个独立脚本的 `-Case`），区分已运行通过、失败、跳过、未收集及已收集但未运行；未运行、跳过、缺失不能计为通过。显式登记允许的环境排除并单独报告，未解释的映射缺口应点名仓库、ID 和节点并判为失败。不能用 L1 命中、runner 退出 0 或套件汇总绿替代节点执行证据。实际收集和对账不在 #119 实现。
 
 ## 7. 渲染视图
 

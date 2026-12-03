@@ -136,6 +136,7 @@ function Remove-ForkRequirementsFixture {
 function Invoke-ForkRequirementsChecker {
     param(
         [string]$RepoPath,
+        [string]$HubPath,
         [switch]$Render,
         [switch]$SelfTest,
         [switch]$Json
@@ -143,6 +144,7 @@ function Invoke-ForkRequirementsChecker {
 
     $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:checker)
     if ($RepoPath) { $arguments += @('-RepoPath', $RepoPath) }
+    if ($HubPath) { $arguments += @('-HubPath', $HubPath) }
     if ($Render) { $arguments += '-Render' }
     if ($SelfTest) { $arguments += '-SelfTest' }
     if ($Json) { $arguments += '-Json' }
@@ -358,6 +360,187 @@ Describe 'check-fork-requirements.ps1' {
         $result.ExitCode | Should Not Be 0
         $result.Output | Should Match 'FIX-04'
         $result.Output | Should Match 'reason=retired notes missing deletion evidence'
+    }
+
+    It 'maps a unittest method to its TestCase class, not another class or a docstring' {
+        $fixture = $script:fixture
+        $file = 'ops/windows/test_deploy_plugin.py'
+        Set-ForkRequirementField $fixture tests @("${file}::unittest:DeploymentTests.test_rollback_restores_hash_and_records_result")
+        $source = @'
+import unittest
+
+# fork-requirement: FIX-01
+class DeploymentTests(unittest.TestCase):
+    def test_rollback_restores_hash_and_records_result(self):
+        pass
+
+    def test_other(self):
+        """
+    def test_rollback_restores_hash_and_records_result(self):
+        """
+        pass
+
+class OtherTests(unittest.TestCase):
+    def test_rollback_restores_hash_and_records_result(self):
+        pass
+'@
+        $testFile = Write-ForkFixtureFile $fixture.Repo $file $source
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        [IO.File]::WriteAllText($testFile, $source.Replace('# fork-requirement: FIX-01', '# removed'))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' $file 'fork-requirement marker missing'
+        [IO.File]::WriteAllText($testFile, ($source -creplace '(?s)    def test_rollback_restores_hash_and_records_result\(self\):\r?\n        pass(?=\s+def test_other)', ''))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' $file 'test node not found in source'
+    }
+
+    It 'maps a Qwen script Case declared by ValidateSet and rejects a removed case' {
+        $fixture = $script:fixture
+        $file = 'ops/tests/refresh-qwen-quota.test.ps1'
+        Set-ForkRequirementField $fixture tests @("${file}::case:BudgetMaximum")
+        $source = @'
+# fork-requirement: FIX-01
+param(
+    [Parameter(Mandatory=$true)][string]$ArtifactDirectory,
+    [ValidateSet('Success','BudgetMaximum')][string]$Case='Success'
+)
+if($Case -eq 'BudgetMaximum') { '60s' }
+'@
+        $testFile = Write-ForkFixtureFile $fixture.Repo $file $source
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        [IO.File]::WriteAllText($testFile, $source.Replace('# fork-requirement: FIX-01', '# removed'))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' $file 'fork-requirement marker missing'
+        [IO.File]::WriteAllText($testFile, $source.Replace(",'BudgetMaximum'", ''))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' $file 'test node not found in source'
+    }
+
+    It 'maps a local Pester It declaration and does not accept strings as nodes' {
+        $fixture = $script:fixture
+        $file = 'ops/tests/Deployment.Tests.ps1'
+        Set-ForkRequirementField $fixture tests @("${file}::pester:restores the old binary")
+        $source = @'
+# fork-requirement: FIX-01
+Describe 'deployment' {
+    It 'restores the old binary' { $true | Should Be $true }
+}
+$decoy = "It 'restores the old binary' {}"
+'@
+        $testFile = Write-ForkFixtureFile $fixture.Repo $file $source
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        [IO.File]::WriteAllText($testFile, ($source -replace '(?m)^    It .*$', ''))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' $file 'test node not found in source'
+    }
+
+    It 'resolves only CORE-15 hub anchors using the operator-supplied hub, without scanning the hub for forbid' {
+        $fixture = $script:fixture
+        $hub = Join-Path $fixture.Root 'separate/hub'
+        $file = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
+        $scriptFile = 'ops/deploy-local-cpa-core.ps1'
+        $source = @'
+# fork-requirement: CORE-15
+Describe 'Core deployment' {
+    It 'rolls back an unready binary' { $true | Should Be $true }
+}
+'@
+        $testFile = Write-ForkFixtureFile $hub $file $source
+        $protected = Write-ForkFixtureFile $hub $scriptFile '# UPSTREAM_LEGACY_BALANCE_TOKEN lives outside Core'
+        Set-ForkRequirementField $fixture id 'CORE-15'
+        Set-ForkRequirementField $fixture files @("hub:$scriptFile")
+        Set-ForkRequirementField $fixture tests @("hub:${file}::pester:rolls back an unready binary")
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Render).ExitCode | Should Be 0
+
+        [IO.File]::WriteAllText($testFile, $source.Replace('# fork-requirement: CORE-15', '# removed'))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' "hub:$file" 'fork-requirement marker missing'
+        [IO.File]::WriteAllText($testFile, $source.Replace('rolls back an unready binary', 'renamed'))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' "hub:$file" 'test node not found in source'
+        [IO.File]::WriteAllText($testFile, $source)
+        Remove-Item -LiteralPath $protected
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' "hub:$scriptFile" 'file missing'
+
+        $outside = Write-ForkFixtureFile $hub 'ops/private.ps1' $source
+        Set-ForkRequirementField $fixture files @('hub:ops/private.ps1')
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' 'hub:ops/private.ps1' 'hub path not allowed'
+        Set-ForkRequirementField $fixture tests @("hub:${file}::pester:rolls back an unready binary") -Index 1
+        $denied = (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Render -Json).Output | ConvertFrom-Json
+        $foreign = $denied.repositories[0].failures | Where-Object { $_.id -eq 'FIX-02' }
+        $foreign.reason | Should Match '^hub path not allowed'
+    }
+
+    It 'rejects local traversal and absolute test paths even when the external targets exist' {
+        $fixture = $script:fixture
+        $path = Write-ForkFixtureFile $fixture.Root 'outside/guard_test.go' "// fork-requirement: FIX-01`nfunc TestEscape(t *testing.T) {}"
+        Set-ForkRequirementField $fixture files @('../outside/guard_test.go')
+        Set-ForkRequirementField $fixture tests @((Split-Path -Parent $path) + '::TestEscape')
+        $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render -Json
+        $result.ExitCode | Should Be 1
+        $failures = ($result.Output | ConvertFrom-Json).repositories[0].failures
+        $failures.Count | Should Be 2
+        @($failures | Where-Object { $_.reason -like 'path must stay inside*' }).Count | Should Be 2
+    }
+
+    It 'does not treat an empty hub workspace as a successful all check' {
+        $result = Invoke-ForkRequirementsChecker -RepoPath all -HubPath (Join-Path $script:fixture.Root 'missing-hub')
+        $result.ExitCode | Should Be 2
+        $result.Output | Should Match 'no CPA-\* directories found under HubPath'
+    }
+
+    It 'does not cross a nested repository for forbid or local mappings' {
+        $fixture = $script:fixture
+        $path = Write-ForkFixtureFile $fixture.Repo 'inner/sample_test.go' "// fork-requirement: FIX-01`nfunc TestInner(t *testing.T) {} // UPSTREAM_LEGACY_BALANCE_TOKEN"
+        $gitFile = Write-ForkFixtureFile $fixture.Repo 'inner/.git' 'gitdir: /not-used'
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        Set-ForkRequirementField $fixture tests @('inner::TestInner')
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render -Json) 'FIX-01' 'inner' 'path must stay inside'
+    }
+
+    It 'requires the web case to be a direct child of the exact named suite' {
+        $fixture = $script:fixture
+        $file = 'web/src/sample.test.ts'
+        $source = @'
+/* fork-requirement: FIX-02 */
+describe('sample suite', () => {
+  it('renders sample', () => {})
+})
+describe('neighbor suite', () => {
+  it('renders sample', () => {})
+})
+'@
+        [IO.File]::WriteAllText($fixture.WebTestPath, $source)
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        [IO.File]::WriteAllText($fixture.WebTestPath, $source.Replace('/* fork-requirement: FIX-02 */', 'const example = "/* fork-requirement: FIX-02 */"'))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-02' $file 'fork-requirement marker missing'
+        $declaration = "  it('renders sample', () => {})"
+        [IO.File]::WriteAllText($fixture.WebTestPath, $source.Remove($source.IndexOf($declaration), $declaration.Length))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-02' $file 'test node not found in source'
+        [IO.File]::WriteAllText($fixture.WebTestPath, $source.Replace("describe('sample suite'", "describe('wrong suite'"))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-02' $file 'test node not found in source'
+    }
+
+    It 'does not count web test text in comments, strings, helpers or a different nesting level' {
+        $fixture = $script:fixture
+        $file = 'web/src/sample.test.ts'
+        [IO.File]::WriteAllText($fixture.WebTestPath, @'
+/* fork-requirement: FIX-02 */
+const snippet = `
+describe('sample suite', () => {
+  it('renders sample', () => {})
+})`
+describe('sample suite', () => {
+  // it('renders sample', () => {})
+  /*
+  it('renders sample', () => {})
+  */
+  const source = "it('renders sample', () => {})"
+  function helper() {
+    it('renders sample', () => {})
+  }
+  describe('nested', () => {
+    it('renders sample', () => {})
+  })
+})
+it('renders sample', () => {})
+'@)
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render -Json) 'FIX-02' $file 'test node not found in source'
+        Set-ForkRequirementField $fixture tests @("${file}::sample suite > nested > renders sample") -Index 1
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
     }
 
     It 'emits parseable JSON with repository and failure details' {

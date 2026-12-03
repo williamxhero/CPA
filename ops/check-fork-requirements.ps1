@@ -10,10 +10,10 @@
       * id is unique and matches \A[A-Z]+-[0-9]{2}\z
       * priority is P0, P1 or P2
       * tests are present (P2 may be empty only with a manual: reason in notes)
-      * every test node exists in the source (grep)
+      * every test node has a supported source declaration; no tests are collected or run
       * every mapped test file contains fork-requirement: <ID>
-      * every path in files exists
-      * every forbid regular expression misses tracked/existing text files
+      * every path in files exists and stays within its repository (except CORE-15 hub: anchors)
+      * every active P0 has a forbid rule and no rule matches tracked/existing text files
       * docs/fork/REQUIREMENTS.md matches the rendered view
       * retired requirements carry deletion evidence in notes
 
@@ -23,8 +23,12 @@
     not met. -Json emits a machine-readable summary instead of the human report.
 
 .PARAMETER RepoPath
-    One or more child repository paths, or all to use every CPA-* directory
-    beside this workspace.
+    One or more child repository paths, or all to use the CPA-* directories
+    under HubPath.
+
+.PARAMETER HubPath
+    Trusted hub checkout for the allowlisted CORE-15 hub: references.
+    Defaults to the checkout containing this checker, not a neighbor of RepoPath.
 
 .PARAMETER Render
     Rewrite docs/fork/REQUIREMENTS.md before checking.
@@ -45,10 +49,12 @@ param(
     [Parameter(Position = 0)][string[]]$RepoPath = @(),
     [switch]$Render,
     [switch]$SelfTest,
-    [switch]$Json
+    [switch]$Json,
+    [string]$HubPath
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $HubPath) { $HubPath = Split-Path -Parent $PSScriptRoot }
 $script:RegistryRelativePath = 'docs/fork/requirements.json'
 $script:RenderRelativePath = 'docs/fork/REQUIREMENTS.md'
 $script:RequiredFields = @('id', 'title', 'priority', 'contract', 'surface', 'files', 'tests', 'forbid', 'guard', 'notes')
@@ -76,11 +82,55 @@ function Get-RepoRelativePath {
     return ($full -replace '\\', '/')
 }
 
-function Join-RepoPath {
-    param([string]$Repo, [string]$RelativePath)
-    $clean = $RelativePath -replace '/', '\'
-    if ([IO.Path]::IsPathRooted($clean)) { return $clean }
-    return (Join-Path $Repo $clean)
+function Resolve-LocalAnchor {
+    param([string]$Root, [string]$Path, [switch]$AllowRoot, [hashtable]$CheckedDirectories)
+
+    $relative = $Path.Replace('\', '/') -replace '^\./', ''
+    if ($AllowRoot -and $relative -in @('.', '')) { return $Root }
+    if (-not $relative -or $relative -match '[:<>"|?*\x00-\x1f]') { return }
+    $full = $Root
+    foreach ($part in $relative.Split('/')) {
+        # Do not permit Win32 normalization, alternate streams, devices, or Git internals.
+        if (-not $part -or $part -match '[. ]$|^\.git$|^(CON|AUX|NUL|PRN|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])(?:\.|$)') { return }
+        $full = [IO.Path]::Combine($full, $part)
+        if ($CheckedDirectories -and $CheckedDirectories.ContainsKey($full)) { continue }
+        $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        if ($item -and $item.PSIsContainer) {
+            if (Test-Path -LiteralPath (Join-Path $full '.git')) { return }
+            if ($null -ne $CheckedDirectories) { $CheckedDirectories[$full] = $true }
+        }
+    }
+    return $full
+}
+
+function Resolve-RegistryAnchor {
+    param([string]$Repo, [string]$Id, [string]$Path, [string]$Kind, $Failures)
+
+    if ($Path.StartsWith('hub:', [StringComparison]::Ordinal)) {
+        $relative = $Path.Substring(4)
+        $testAnchor = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
+        $allowed = $Id -ceq 'CORE-15' -and (
+            ($Kind -ceq 'pester' -and $relative -ceq $testAnchor) -or
+            ($Kind -ceq 'file' -and $relative -cin @('ops/deploy-local-cpa-core.ps1', $testAnchor)))
+        if (-not $allowed) {
+            Add-Failure $Failures $Id $Path 'hub path not allowed: only the CORE-15 deployment script and Pester file are allowlisted'
+            return
+        }
+        if (-not (Test-Path -LiteralPath $HubPath -PathType Container)) {
+            Add-Failure $Failures $Id $Path 'hub checkout missing: supply -HubPath'
+            return
+        }
+        $full = Resolve-LocalAnchor (Resolve-Path -LiteralPath $HubPath).ProviderPath $relative
+    }
+    else {
+        $full = Resolve-LocalAnchor $Repo $Path -AllowRoot:($Kind -ceq 'go')
+    }
+    if (-not $full) {
+        Add-Failure $Failures $Id $Path 'path must stay inside its repository (relative path, no traversal, reparse points or nested repositories)'
+        return
+    }
+    return $full
 }
 
 function Test-IsRetired {
@@ -106,11 +156,13 @@ function Get-CandidateFiles {
     if (Test-Path -LiteralPath $gitDirectory) {
         $listing = & git -C $Repo ls-files -z 2>$null
         if ($LASTEXITCODE -eq 0) {
+            $checkedDirectories = @{}
             $joined = if ($null -eq $listing) { '' } else { @($listing) -join "`n" }
             foreach ($relative in ($joined -split "`0")) {
                 if (-not $relative) { continue }
-                $full = Join-Path $Repo ($relative -replace '/', '\')
-                if (Test-Path -LiteralPath $full -PathType Leaf) {
+                if ($relative -match '(?:^|/)node_modules(?:/|$)') { continue }
+                $full = Resolve-LocalAnchor $Repo $relative -CheckedDirectories $checkedDirectories
+                if ($full -and (Test-Path -LiteralPath $full -PathType Leaf)) {
                     $files.Add($full) | Out-Null
                 }
             }
@@ -118,11 +170,16 @@ function Get-CandidateFiles {
         }
     }
 
-    foreach ($file in @(Get-ChildItem -LiteralPath $Repo -Recurse -File -Force -ErrorAction SilentlyContinue)) {
-        $full = $file.FullName
-        if ($full -match '\\\.git\\') { continue }
-        if ($full -match '\\node_modules\\') { continue }
-        $files.Add($full) | Out-Null
+    $directories = New-Object 'System.Collections.Generic.Stack[string]'
+    $directories.Push($Repo)
+    while ($directories.Count -gt 0) {
+        foreach ($item in @(Get-ChildItem -LiteralPath ($directories.Pop()) -Force)) {
+            if ($item.Name -in @('.git', 'node_modules') -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            if ($item.PSIsContainer) {
+                if (-not (Test-Path -LiteralPath (Join-Path $item.FullName '.git'))) { $directories.Push($item.FullName) }
+            }
+            else { $files.Add($item.FullName) | Out-Null }
+        }
     }
     return @($files | Sort-Object -Unique)
 }
@@ -166,6 +223,7 @@ function Find-ForbidMatches {
             $text = [IO.File]::ReadAllText($full)
         }
         catch {
+            Add-Failure $Failures '-' (Get-RepoRelativePath $Repo $full) "forbid source could not be read: $($_.Exception.Message)"
             continue
         }
         $probeLength = [Math]::Min(8192, $text.Length)
@@ -203,23 +261,22 @@ function Test-GoTestNode {
         [string]$Repo,
         [string]$Id,
         [string]$PackagePath,
+        [string]$Directory,
         [string]$TestName,
         $Failures
     )
 
-    $cleanPackage = $PackagePath -replace '/', '\'
-    if ($cleanPackage.StartsWith('.\')) { $cleanPackage = $cleanPackage.Substring(2) }
-    $directory = Join-RepoPath -Repo $Repo -RelativePath $cleanPackage
     if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
         Add-Failure $Failures $Id $PackagePath "test node not found in source: $PackagePath::$TestName (package directory missing)"
         return
     }
 
-    $testPattern = '\bfunc\s+' + [regex]::Escape($TestName) + '\s*\('
+    $testPattern = '(?m)^func[ \t]+' + [regex]::Escape($TestName) + '\s*\('
     $matchedFiles = New-Object System.Collections.ArrayList
-    foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*_test.go' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+    foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*_test.go' -File | Sort-Object Name)) {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
         $testText = [IO.File]::ReadAllText($file.FullName)
-        if ($testText -match $testPattern) {
+        if ($testText -cmatch $testPattern) {
             $matchedFiles.Add($file) | Out-Null
         }
     }
@@ -228,52 +285,181 @@ function Test-GoTestNode {
         return
     }
 
-    $markerPattern = 'fork-requirement:\s*' + [regex]::Escape($Id) + '(?![A-Za-z0-9])'
+    $markerPattern = '(?m)^[ \t]*//[ \t]*fork-requirement:[ \t]*' + [regex]::Escape($Id) + '[ \t]*\r?$'
     foreach ($file in $matchedFiles) {
-        if ([IO.File]::ReadAllText($file.FullName) -match $markerPattern) { return }
+        if ([IO.File]::ReadAllText($file.FullName) -cmatch $markerPattern) { return }
     }
 
     $firstFile = Get-RepoRelativePath -Repo $Repo -Path $matchedFiles[0].FullName
     Add-Failure $Failures $Id $firstFile "fork-requirement marker missing: expected 'fork-requirement: $Id'"
 }
 
+function Test-WebDeclaration {
+    param([string]$Text, [string[]]$Path, [string]$Id)
+
+    # Deliberately limited source recognizer, not a JS parser or a Vitest collector.
+    # Treat non-suite grouping as opaque for the purpose of locating declarations.
+    $literal = @'
+(?:'[^'\\\r\n]*'|"[^"\\\r\n]*")
+'@
+    $tokens = @'
+(?mx)
+    (?<suite> ^[\t ]* describe (?:\.(?:skip|only))? \s*\(\s* (?<suiteName> LITERAL ) \s*,\s*
+        (?: (?:async\s+)? \(\s*\)\s*=> | (?:async\s+)?function\s*\(\s*\) ) \s*\{ )
+  | (?<case> ^[\t ]* (?:it|test) (?:\.(?:skip|only|todo))? \s*\(\s* (?<caseName> LITERAL ) \s*(?=[,)]))
+  | (?<comment> //[^\r\n]* | /\*[\s\S]*?\*/ )
+  | (?<quoted> '(?:\\[\s\S]|[^'\\\r\n])*' | "(?:\\[\s\S]|[^"\\\r\n])*" | `(?:\\[\s\S]|[^`\\])*` )
+  | (?<regex> (?<=[(=,:;!&|?{\[>]) [\t ]* / (?![/*]) (?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\[\\\r\n])+ / [a-z]* )
+  | (?<delimiter> [(){}\[\]] )
+'@
+    $scopes = [Collections.Generic.Stack[object]]::new()
+    $currentPath = @()
+    $count = 0
+    $hasMarker = $false
+    $markerPattern = '\A(?:/\*\s*fork-requirement:[ \t]*' + [regex]::Escape($Id) + '\s*\*/|//[ \t]*fork-requirement:[ \t]*' + [regex]::Escape($Id) + '[ \t]*)\z'
+    foreach ($token in [regex]::Matches($Text, $tokens.Replace('LITERAL', $literal))) {
+        if ($token.Groups['suite'].Success -or $token.Groups['case'].Success) {
+            $suite = $token.Groups['suite'].Success
+            $label = if ($suite) { $token.Groups['suiteName'].Value } else { $token.Groups['caseName'].Value }
+            $name = $label.Substring(1, $label.Length - 2)
+            $eligible = $scopes.Count -eq 0 -or $scopes.Peek().Suite
+            if ($suite) {
+                $scopes.Push(@{ Close = ')'; Suite = $false })
+                $scopes.Push(@{ Close = '}'; Suite = $eligible })
+                if ($eligible) { $currentPath += $name }
+            }
+            else {
+                $scopes.Push(@{ Close = ')'; Suite = $false })
+                if ($eligible -and $Path.Length -eq $currentPath.Length + 1 -and $name -ceq $Path[-1]) {
+                    $sameSuite = $true
+                    for ($i = 0; $i -lt $currentPath.Length; $i++) {
+                        if ($currentPath[$i] -cne $Path[$i]) { $sameSuite = $false; break }
+                    }
+                    if ($sameSuite) { $count++ }
+                }
+            }
+        }
+        elseif ($token.Groups['delimiter'].Success) {
+            switch ($token.Value) {
+                '(' { $scopes.Push(@{ Close = ')'; Suite = $false }) }
+                '[' { $scopes.Push(@{ Close = ']'; Suite = $false }) }
+                '{' { $scopes.Push(@{ Close = '}'; Suite = $false }) }
+                default {
+                    if ($scopes.Count -eq 0 -or $scopes.Peek().Close -ne $token.Value) { return @{ Found = $false; HasMarker = $hasMarker } }
+                    if ($scopes.Pop().Suite) { $currentPath = @($currentPath | Select-Object -SkipLast 1) }
+                }
+            }
+        }
+        elseif ($token.Groups['comment'].Success -and $token.Value -cmatch $markerPattern) { $hasMarker = $true }
+    }
+    return @{ Found = ($scopes.Count -eq 0 -and $count -eq 1); HasMarker = $hasMarker }
+}
+
 function Test-FrontendTestNode {
     param(
-        [string]$Repo,
         [string]$Id,
         [string]$TestFile,
         [string]$TestPath,
+        [string]$Full,
         $Failures
     )
 
-    $full = Join-RepoPath -Repo $Repo -RelativePath $TestFile
-    $relative = Get-RepoRelativePath -Repo $Repo -Path $full
+    $relative = $TestFile
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
         Add-Failure $Failures $Id $relative "test node not found in source: $TestFile::$TestPath (mapped file missing)"
         return
     }
 
-    $testName = ($TestPath -split ' > ')[-1].Trim()
-    if (-not $testName) { $testName = $TestPath.Trim() }
+    $parts = @($TestPath -split ' > ')
     $text = [IO.File]::ReadAllText($full)
-    $needles = @(
-        "it('$testName'",
-        "it(`"$testName`"",
-        "test('$testName'",
-        "test(`"$testName`""
-    )
-    $found = $false
-    foreach ($needle in $needles) {
-        if ($text.Contains($needle)) { $found = $true; break }
-    }
-    if (-not $found) {
-        Add-Failure $Failures $Id $relative "test node not found in source: $TestFile::$testName"
+    $declaration = Test-WebDeclaration $text $parts $Id
+    if (-not $declaration.Found) {
+        Add-Failure $Failures $Id $relative "test node not found in source: ${TestFile}::$TestPath (missing, ambiguous or unsupported declaration)"
         return
     }
 
-    $markerPattern = 'fork-requirement:\s*' + [regex]::Escape($Id) + '(?![A-Za-z0-9])'
-    if ($text -notmatch $markerPattern) {
+    if (-not $declaration.HasMarker) {
         Add-Failure $Failures $Id $relative "fork-requirement marker missing: expected 'fork-requirement: $Id'"
+    }
+}
+
+function Test-UnittestMethod {
+    param([string]$Text, [string]$Name)
+
+    # Mask string literals and comments while preserving line/indent boundaries.
+    $ignored = @'
+(?s)"""(?:\\.|(?!""").)*"""|'''(?:\\.|(?!''').)*'''|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\#[^\r\n]*
+'@
+    $source = [regex]::Replace($Text, $ignored, { param($m) $m.Value -replace '[^\r\n]', ' ' })
+    $class, $method = $Name -split '\.', 2
+    $header = '(?m)^class[ \t]+' + [regex]::Escape($class) + '[ \t]*\([ \t]*unittest\.TestCase[ \t]*\)[ \t]*:[ \t]*\r?$'
+    foreach ($match in [regex]::Matches($source, $header)) {
+        $indent = $null
+        foreach ($line in ($source.Substring($match.Index + $match.Length) -split '\r?\n')) {
+            if ($line -notmatch '\S') { continue }
+            if ($line -cnotmatch '^( +)\S') { break }
+            if ($null -eq $indent) { $indent = $Matches[1].Length }
+            if ($Matches[1].Length -lt $indent) { break }
+            if ($line -cmatch ('^ {' + $indent + '}def[ \t]+' + [regex]::Escape($method) + '[ \t]*\(')) { return $true }
+        }
+    }
+    return $false
+}
+
+function Test-PowerShellNode {
+    param([string]$Text, [string]$Kind, [string]$Name)
+
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { return $false }
+    if ($Kind -ceq 'case') {
+        foreach ($parameter in $ast.ParamBlock.Parameters) {
+            if ($parameter.Name.VariablePath.UserPath -ine 'Case') { continue }
+            foreach ($attribute in $parameter.Attributes) {
+                if ($attribute -isnot [System.Management.Automation.Language.AttributeAst] -or $attribute.TypeName.Name -ine 'ValidateSet') { continue }
+                foreach ($argument in $attribute.PositionalArguments) {
+                    if ($argument -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $argument.Value -ceq $Name) { return $true }
+                }
+            }
+        }
+        return $false
+    }
+
+    $cases = $ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'It'
+    }, $true)
+    $matchesByName = 0
+    foreach ($case in $cases) {
+        $elements = $case.CommandElements
+        if ($elements.Count -lt 3 -or $case.InvocationOperator -ne 'Unknown') { continue }
+        $label = $elements[1]
+        if ($label -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+            $label.StringConstantType -in @('SingleQuoted', 'DoubleQuoted') -and $label.Value -ceq $Name -and
+            @($elements | Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }).Count -gt 0) {
+            $matchesByName++
+        }
+    }
+    return ($matchesByName -eq 1)
+}
+
+function Test-ExplicitTestNode {
+    param([string]$FullPath, [string]$File, [string]$Id, [string]$Kind, [string]$Name, $Failures)
+
+    if (-not (Test-Path -LiteralPath $FullPath -PathType Leaf)) {
+        Add-Failure $Failures $Id $File "test node not found in source: ${File}::${Kind}:$Name (mapped file missing)"
+        return
+    }
+    $text = [IO.File]::ReadAllText($FullPath)
+    $found = if ($Kind -ceq 'unittest') { Test-UnittestMethod $text $Name } else { Test-PowerShellNode $text $Kind $Name }
+    if (-not $found) {
+        Add-Failure $Failures $Id $File "test node not found in source: ${File}::${Kind}:$Name (missing, ambiguous or unsupported declaration)"
+        return
+    }
+    $marker = '(?m)^[ \t]*#[ \t]*fork-requirement:[ \t]*' + [regex]::Escape($Id) + '[ \t]*\r?$'
+    if ($text -cnotmatch $marker) {
+        Add-Failure $Failures $Id $File "fork-requirement marker missing: expected 'fork-requirement: $Id'"
     }
 }
 
@@ -297,13 +483,32 @@ function Test-TestNode {
         return
     }
 
-    $isFrontend = ($left -match '\.(ts|tsx|js|jsx|mjs|cjs|vue)$') -or ($right -match ' > ')
-    if ($isFrontend) {
-        Test-FrontendTestNode -Repo $Repo -Id $Id -TestFile $left -TestPath $right -Failures $Failures
+    if ($left -match '\.(ts|tsx|js|jsx|mjs|cjs|vue)$') {
+        $full = Resolve-RegistryAnchor $Repo $Id $left 'web' $Failures
+        if ($full) { Test-FrontendTestNode -Id $Id -TestFile $left -TestPath $right -Full $full -Failures $Failures }
+        return
     }
-    else {
-        Test-GoTestNode -Repo $Repo -Id $Id -PackagePath $left -TestName $right -Failures $Failures
+
+    if ($right -cmatch '\A(unittest|pester|case):(.+)\z') {
+        $kind = $Matches[1]
+        $name = $Matches[2]
+        $valid = switch ($kind) {
+            'unittest' { $left -match '\.py$' -and $name -cmatch '\A[A-Za-z_][A-Za-z_0-9]*\.test[A-Za-z_0-9]*\z' }
+            'pester' { $left -match '\.Tests\.ps1$' -and -not [string]::IsNullOrWhiteSpace($name) }
+            'case' { $left -match '\.test\.ps1$' -and $name -cmatch '\A[A-Za-z][A-Za-z_0-9-]*\z' }
+        }
+        if ($valid) {
+            $full = Resolve-RegistryAnchor $Repo $Id $left $kind $Failures
+            if ($full) { Test-ExplicitTestNode $full $left $Id $kind $name $Failures }
+            return
+        }
     }
+    elseif ($right -cmatch '\ATest[A-Za-z_0-9]+\z' -and $left -notmatch '\.(py|ps1)$') {
+        $full = Resolve-RegistryAnchor $Repo $Id $left 'go' $Failures
+        if ($full) { Test-GoTestNode -Repo $Repo -Id $Id -PackagePath $left -Directory $full -TestName $right -Failures $Failures }
+        return
+    }
+    Add-Failure $Failures $Id $script:RegistryRelativePath "invalid test node format: $Node (expected Go, Vitest, unittest:, pester: or case:)"
 }
 
 function Get-GuardStatus {
@@ -424,8 +629,9 @@ function Test-Repository {
         failures        = $failures
     }
 
-    $registryFull = Join-Path $Repo 'docs\fork\requirements.json'
-    $renderFull = Join-Path $Repo 'docs\fork\REQUIREMENTS.md'
+    $registryFull = Resolve-RegistryAnchor $Repo '-' $script:RegistryRelativePath 'registry' $failures
+    $renderFull = Resolve-RegistryAnchor $Repo '-' $script:RenderRelativePath 'render' $failures
+    if (-not $registryFull -or -not $renderFull) { return $result }
     if (-not (Test-Path -LiteralPath $registryFull -PathType Leaf)) {
         Add-Failure $failures '-' $script:RegistryRelativePath "requirements registry missing: $registryFull"
         return $result
@@ -547,7 +753,7 @@ function Test-Repository {
                 }
             }
             foreach ($test in $tests) {
-                if ([string]::IsNullOrWhiteSpace([string]$test)) {
+                if ($test -isnot [string] -or [string]::IsNullOrWhiteSpace($test)) {
                     Add-Failure $failures $id $script:RegistryRelativePath 'empty test node'
                     continue
                 }
@@ -569,13 +775,16 @@ function Test-Repository {
 
         if (-not $retired -and $filesValid) {
             foreach ($file in $files) {
-                if ([string]::IsNullOrWhiteSpace([string]$file)) {
-                    Add-Failure $failures $id $script:RegistryRelativePath 'empty protected file path'
+                if ($file -isnot [string] -or [string]::IsNullOrWhiteSpace($file)) {
+                    Add-Failure $failures $id $script:RegistryRelativePath 'protected file path must be a non-empty string'
                     continue
                 }
-                $full = Join-RepoPath -Repo $Repo -RelativePath ([string]$file)
-                if (-not (Test-Path -LiteralPath $full)) {
-                    Add-Failure $failures $id ([string]$file -replace '\\', '/') 'file missing'
+                $relative = $file.Replace('\', '/')
+                # Do not normalize an explicit hub qualifier before matching its allowlist.
+                if ($file.StartsWith('hub:', [StringComparison]::Ordinal)) { $relative = $file }
+                $full = Resolve-RegistryAnchor $Repo $id $relative 'file' $failures
+                if ($full -and -not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                    Add-Failure $failures $id $relative 'file missing'
                 }
             }
         }
@@ -710,9 +919,8 @@ func TestSampleGuard(t *testing.T) {
 function Invoke-SelfCheck {
     param([string]$Repo, [switch]$RenderView)
 
-    $childArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-RepoPath', $Repo)
-    if ($RenderView) { $childArguments += '-Render' }
-    $childOutput = & powershell.exe @childArguments 2>&1 | Out-String
+    # An invoked script has its own scope; exit sets LASTEXITCODE without spawning a console.
+    $childOutput = & $PSCommandPath -RepoPath $Repo -Render:$RenderView 2>&1 | Out-String
     $childExit = $LASTEXITCODE
     return [pscustomobject]@{ ExitCode = $childExit; Output = $childOutput }
 }
@@ -826,10 +1034,12 @@ if ($RepoPath.Count -eq 0) {
 $candidates = New-Object System.Collections.ArrayList
 foreach ($entry in $RepoPath) {
     if ($entry -eq 'all') {
-        $workspace = Split-Path -Parent $PSScriptRoot
-        foreach ($directory in @(Get-ChildItem -LiteralPath $workspace -Directory -Filter 'CPA-*' -ErrorAction SilentlyContinue | Sort-Object Name)) {
-            $candidates.Add($directory.FullName) | Out-Null
+        $directories = @(Get-ChildItem -LiteralPath $HubPath -Directory -Filter 'CPA-*' -ErrorAction SilentlyContinue | Sort-Object Name)
+        if ($directories.Count -eq 0) {
+            Write-Output "no CPA-* directories found under HubPath: $HubPath; supply -HubPath or an explicit -RepoPath"
+            exit 2
         }
+        foreach ($directory in $directories) { $candidates.Add($directory.FullName) | Out-Null }
         continue
     }
     $candidates.Add($entry) | Out-Null
