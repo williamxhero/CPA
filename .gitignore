@@ -11,11 +11,16 @@
 /docs/architecture/*
 !/docs/architecture/provider-scheduling.md
 
+# Fork requirements registry convention and the L1 traceability checker
+!/docs/fork/
+!/docs/fork/*
+
 # Ops tooling: resource catalog identity repair and guard
 !/ops/
 /ops/*
 !/ops/catalog-seal-repair.ps1
 !/ops/catalog-identity-guard.ps1
+!/ops/check-fork-requirements.ps1
 !/ops/repair-catalog-identity-window.ps1
 !/ops/lib/
 !/ops/lib/*
@@ -28,6 +33,7 @@
 !/ops/tests/CatalogFixtures.ps1
 !/ops/tests/CatalogGuardHook.Tests.ps1
 !/ops/tests/CatalogWindow.Tests.ps1
+!/ops/tests/ForkRequirements.Tests.ps1
 !/ops/tests/run-tests.ps1
 
 # Ops documentation (written by a later ticket)

@@ -21,7 +21,8 @@ if (-not $Path) {
     $Path = @(
         (Join-Path $PSScriptRoot 'CatalogIdentity.Tests.ps1'),
         (Join-Path $PSScriptRoot 'CatalogGuardHook.Tests.ps1'),
-        (Join-Path $PSScriptRoot 'CatalogWindow.Tests.ps1')
+        (Join-Path $PSScriptRoot 'CatalogWindow.Tests.ps1'),
+        (Join-Path $PSScriptRoot 'ForkRequirements.Tests.ps1')
     )
 }
 foreach ($file in @($Path)) {
