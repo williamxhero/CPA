@@ -869,6 +869,51 @@ describe('outer', () => {
     }
 }
 
+Describe 'check-fork-requirements.ps1 exact Hub anchors' {
+    It 'refuses a non-exact CORE-15 deploy anchor before reading its source' {
+        $fixture = New-ForkRequirementsFixture
+        try {
+            $hub = Join-Path $fixture.Root 'hub'
+            $deploy = 'ops/deploy-local-cpa-core.ps1'
+            $nonExact = $deploy.Insert(11, [string][char]0x00AD)
+            $test = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
+            $canonical = Write-ForkFixtureFile $hub $deploy '# synthetic deployment source'
+            $null = Write-ForkFixtureFile $hub $test "# fork-requirement: CORE-15`nIt 'rolls back' {}"
+            Set-ForkRequirementField $fixture id 'CORE-15'
+            Set-ForkRequirementField $fixture files @("hub:$deploy")
+            Set-ForkRequirementField $fixture tests @("hub:${test}::pester:rolls back")
+            Set-ForkRequirementField $fixture forbid @('SYNTHETIC_FORBID_MATCH')
+            (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Render).ExitCode | Should Be 0
+
+            # A read attempt on the non-exact fixture would produce a sharing error.
+            $path = Write-ForkFixtureFile $hub $nonExact '# synthetic non-exact source'
+            $locked = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+            try {
+                $refusal = 'hub path not allowed: only the CORE-15 deployment script and Pester file are allowlisted'
+                Set-ForkRequirementField $fixture files @("hub:$nonExact")
+                $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json
+                $result.ExitCode | Should Be 1
+                $failures = ($result.Output | ConvertFrom-Json).repositories[0].failures
+                ($failures.reason -join "`n") | Should Be "CORE-15 forbid requires the deployment script in files`n$refusal"
+                [string]::Equals($failures[0].file, "hub:$deploy", [StringComparison]::Ordinal) | Should Be $true
+                [string]::Equals($failures[1].file, "hub:$nonExact", [StringComparison]::Ordinal) | Should Be $true
+
+                # The rejected spelling must not replace an already selected canonical source.
+                [IO.File]::WriteAllText($canonical, '# SYNTHETIC_FORBID_MATCH')
+                Set-ForkRequirementField $fixture files @("hub:$deploy", "hub:$nonExact")
+                $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json
+                $result.ExitCode | Should Be 1
+                $failures = ($result.Output | ConvertFrom-Json).repositories[0].failures
+                ($failures.reason -join "`n") | Should Be "$refusal`nforbid pattern matched: SYNTHETIC_FORBID_MATCH"
+                [string]::Equals($failures[0].file, "hub:$nonExact", [StringComparison]::Ordinal) | Should Be $true
+                $failures[1].file | Should Be "hub:${deploy}:1"
+            }
+            finally { $locked.Dispose() }
+        }
+        finally { Remove-ForkRequirementsFixture -Fixture $fixture }
+    }
+}
+
 Describe 'check-fork-requirements.ps1 rendered view EOF' {
     It 'renders exactly one terminal LF and checks the ending after CRLF normalization' {
         $fixture = New-ForkRequirementsFixture

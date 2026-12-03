@@ -141,9 +141,11 @@ function Resolve-RegistryAnchor {
     if ($Path.StartsWith('hub:', [StringComparison]::Ordinal)) {
         $relative = $Path.Substring(4)
         $testAnchor = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
+        # Hub anchors are literal paths, not linguistic string matches.
+        $isTestAnchor = [string]::Equals($relative, $testAnchor, [StringComparison]::Ordinal)
         $allowed = $Id -ceq 'CORE-15' -and (
-            ($Kind -ceq 'pester' -and $relative -ceq $testAnchor) -or
-            ($Kind -ceq 'file' -and ($Path -ceq $script:CoreDeployAnchor -or $relative -ceq $testAnchor)))
+            ($Kind -ceq 'pester' -and $isTestAnchor) -or
+            ($Kind -ceq 'file' -and ($isTestAnchor -or [string]::Equals($Path, $script:CoreDeployAnchor, [StringComparison]::Ordinal))))
         if (-not $allowed) {
             Add-Failure $Failures $Id $Path 'hub path not allowed: only the CORE-15 deployment script and Pester file are allowlisted'
             return
@@ -828,7 +830,9 @@ function Test-Repository {
         $coreDeployForbid = -not $retired -and $id -ceq 'CORE-15'
         $coreDeploySource = $null
         if (-not $retired -and $filesValid) {
-            if ($coreDeployForbid -and $files -cnotcontains $script:CoreDeployAnchor) {
+            if ($coreDeployForbid -and -not ($files | Where-Object {
+                $_ -is [string] -and [string]::Equals($_, $script:CoreDeployAnchor, [StringComparison]::Ordinal)
+            })) {
                 Add-Failure $failures $id $script:CoreDeployAnchor 'CORE-15 forbid requires the deployment script in files'
             }
             foreach ($file in $files) {
@@ -843,7 +847,7 @@ function Test-Repository {
                 if ($full -and -not (Test-Path -LiteralPath $full -PathType Leaf)) {
                     Add-Failure $failures $id $relative 'file missing'
                 }
-                elseif ($coreDeployForbid -and $relative -ceq $script:CoreDeployAnchor) {
+                elseif ($coreDeployForbid -and [string]::Equals($relative, $script:CoreDeployAnchor, [StringComparison]::Ordinal)) {
                     $coreDeploySource = $full
                 }
             }
