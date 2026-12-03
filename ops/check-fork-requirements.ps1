@@ -733,9 +733,14 @@ function Test-Repository {
         }
 
         if ($properties -contains 'priority') {
-            $priority = [string]$requirement.priority
-            if (@('P0', 'P1', 'P2') -notcontains $priority) {
+            $priority = $requirement.priority
+            if ($priority -isnot [string]) {
+                Add-Failure $failures $id $script:RegistryRelativePath 'invalid priority: expected a JSON string (P0, P1 or P2)'
+                continue
+            }
+            if ($priority -cnotmatch '\AP[012]\z') {
                 Add-Failure $failures $id $script:RegistryRelativePath "invalid priority: '$priority' (expected P0, P1 or P2)"
+                continue
             }
         }
         else {

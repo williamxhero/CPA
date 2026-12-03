@@ -256,6 +256,8 @@ Describe 'check-fork-requirements.ps1' {
         $markdown = [IO.File]::ReadAllText($script:fixture.RenderPath)
         $markdown | Should Match '\| ID \| Priority \| Contract \| Tests \| Guard \|'
         $markdown | Should Match '\| FIX-01 \| P0 \|'
+        $markdown | Should Match '\| FIX-02 \| P1 \|'
+        $markdown | Should Match '\| FIX-03 \| P2 \|'
         $markdown | Should Match '\| FIX-04 \| P2 \|'
         $markdown | Should Match 'retired'
 
@@ -402,10 +404,34 @@ Describe 'check-fork-requirements.ps1' {
         ($failures | Where-Object { $_.reason -like 'invalid id:*expected*' }).Count | Should Be 2
     }
 
+    It 'rejects a lowercase priority even with Render' {
+        $fixture = $script:fixture
+        Set-ForkRequirementField $fixture priority 'p1' -Index 1
+        $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render -Json
+        Assert-ForkFailure $result 'FIX-02' 'docs/fork/requirements.json' "invalid priority: 'p1' (expected P0, P1 or P2)"
+    }
+
+    It 'rejects a single-element priority array even when the rendered view matches' {
+        $fixture = $script:fixture
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        Set-ForkRequirementField $fixture priority @('P1') -Index 1
+        $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json
+        Assert-ForkFailure $result 'FIX-02' 'docs/fork/requirements.json' 'invalid priority: expected a JSON string (P0, P1 or P2)'
+    }
+
+    It 'does not apply active P0 rules to an invalid priority' {
+        $fixture = $script:fixture
+        Set-ForkRequirementField $fixture priority 'p0'
+        Set-ForkRequirementField $fixture forbid @()
+        $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render -Json
+        Assert-ForkFailure $result 'FIX-01' 'docs/fork/requirements.json' "invalid priority: 'p0' (expected P0, P1 or P2)"
+    }
+
     It 'requires a forbid rule for an active P0 but not a retired P0' {
         $fixture = $script:fixture
         Set-ForkRequirementField $fixture priority 'P0' -Index 3
         (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        [IO.File]::ReadAllText($fixture.RenderPath) | Should Match '\| FIX-04 \| P0 \|[^\r\n]*\| retired \|'
         Set-ForkRequirementField $fixture forbid @()
         $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json
         $result.ExitCode | Should Be 1
