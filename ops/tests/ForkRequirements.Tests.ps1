@@ -357,20 +357,6 @@ Describe 'check-fork-requirements.ps1' {
         $result.Output | Should Match 'reason=rendered view is stale'
     }
 
-    It 'accepts CRLF but reports extra and missing trailing newlines as stale' {
-        $fixture = $script:fixture
-        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
-        $view = [IO.File]::ReadAllText($fixture.RenderPath)
-        [IO.File]::WriteAllText($fixture.RenderPath, $view.Replace("`n", "`r`n"))
-        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo).ExitCode | Should Be 0
-        foreach ($modified in @(($view + "`n`n"), $view.Substring(0, $view.Length - 1))) {
-            [IO.File]::WriteAllText($fixture.RenderPath, $modified)
-            Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' 'docs/fork/REQUIREMENTS.md' 'rendered view is stale'
-        }
-        [IO.File]::WriteAllText($fixture.RenderPath, $view, [Text.UTF8Encoding]::new($true))
-        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' 'docs/fork/REQUIREMENTS.md' 'rendered view is stale'
-    }
-
     It 'fails with the repository and path when the registry is missing' {
         Remove-Item -LiteralPath $script:fixture.RegistryPath -Force
 
@@ -814,5 +800,30 @@ describe('outer', () => {
         $result.Output | Should Match 'selftest \[render-stale\]: PASS'
         $result.Output | Should Match 'selftest \[valid-registry\]: PASS'
         $result.Output | Should Match 'selftest result: 6 passed, 0 failed'
+    }
+}
+
+Describe 'check-fork-requirements.ps1 rendered view EOF' {
+    It 'renders exactly one terminal LF and checks the ending after CRLF normalization' {
+        $fixture = New-ForkRequirementsFixture
+        try {
+            $render = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render
+            if ($render.ExitCode -ne 0) { throw "Fixture render exit=$($render.ExitCode): $($render.Output)" }
+            $bytes = [IO.File]::ReadAllBytes($fixture.RenderPath)
+            # The final table row ends with a pipe immediately followed by LF.
+            [BitConverter]::ToString($bytes, $bytes.Length - 2) | Should Be '7C-0A'
+
+            $view = [Text.Encoding]::UTF8.GetString($bytes)
+            $view | Should Not Match "`r"
+            [IO.File]::WriteAllText($fixture.RenderPath, $view.Replace("`n", "`r`n"))
+            (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo).ExitCode | Should Be 0
+            foreach ($modified in @(($view + "`n"), $view.Substring(0, $view.Length - 1))) {
+                [IO.File]::WriteAllText($fixture.RenderPath, $modified)
+                Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' 'docs/fork/REQUIREMENTS.md' 'rendered view is stale'
+            }
+            [IO.File]::WriteAllText($fixture.RenderPath, $view, [Text.UTF8Encoding]::new($true))
+            Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' 'docs/fork/REQUIREMENTS.md' 'rendered view is stale'
+        }
+        finally { Remove-ForkRequirementsFixture -Fixture $fixture }
     }
 }

@@ -601,7 +601,6 @@ function New-RenderContent {
         $lines += "| $id | $priority | $contract | $testsCell | $guard |"
     }
 
-    $lines += ''
     return (($lines -join "`n") + "`n")
 }
 
