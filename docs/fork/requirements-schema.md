@@ -10,7 +10,7 @@ powershell -File ops\check-fork-requirements.ps1 -RepoPath all -Json
 powershell -File ops\check-fork-requirements.ps1 -RepoPath D:\worktrees\CPA-Core-ex -HubPath D:\workspace\CPA
 ```
 
-退出码：`0` 全部通过；`1` 至少一项检查失败；`2` 缺少参数或 `all` 在 `-HubPath` 下找不到子库。`-Render` 先重写 `REQUIREMENTS.md`，再跑同一套检查。普通检查要求 `REQUIREMENTS.md` 存在且与 JSON 渲染结果逐字节一致（统一按 LF 比较），过期即失败。
+退出码：`0` 全部通过；`1` 至少一项检查失败；`2` 缺少参数或 `all` 在 `-HubPath` 下找不到子库。`-Render` 写入 `REQUIREMENTS.md` 并检查结果。`all` 和显式仓库路径都拒绝经过 reparse point 的仓库根或父路径，`-HubPath` 也如此；目标路径的每一级都必须留在真实目录内。普通 Git worktree 的 `.git` 文件不是 reparse point，可以正常使用。普通检查要求视图与渲染结果逐字节一致，只把 CRLF 当作 LF；不忽略 BOM 或尾部空行。
 
 ## 1. 顶层结构
 
@@ -92,9 +92,10 @@ web/src/features/quota/QuotaPage.test.tsx::QuotaPage > renders the fork window l
 web/src/routes/accessNavigation.test.ts::accessNavigation > keeps the fork grouping
 ```
 
-- 文件路径必须以 `.ts`、`.tsx`、`.js`、`.jsx`、`.mjs`、`.cjs` 或 `.vue` 结尾。顶层节点可只写 `<test>`；套件内节点必须写完整且区分大小写的 `describe > … > test` 路径，` > ` 是分隔符，不用于标题。给定路径在该文件中必须唯一。
-- 支持每行开头的直接 `describe('suite', () => { … })`（也可用无参 `function () { … }`，均可 `async`），以及 `it('case', …)` / `test('case', …)`。标题用单引号或双引号，不用转义或模板字符串；允许直接嵌套的同形 `describe`。普通注释、字符串及其他代码块中的同名文本不替代对应节点。
-- `.skip`、`.only`、测试上的 `.todo` 仍可定位**源码声明**，不是运行证据。动态名称、`.each`、条件/包装注册和需要完整 JS/TS/JSX 解析的写法不保证识别；L1 不展开这些用例，无法确认的映射报缺失/不支持，不从别的 suite 借节点。
+- 映射实际的 Vitest 测试文件（`.ts`、`.tsx`、`.js`、`.jsx`、`.mjs` 或 `.cjs`），不映射 `.vue` 组件。顶层节点可只写 `<test>`；套件内节点必须写完整且区分大小写的 `describe > … > test` 路径，` > ` 是分隔符，不用于标题。给定路径在该文件中必须唯一。
+- 支持直接的 `describe('suite', () => { … })`（也可用无参 `function () { … }`，均可 `async`），以及带函数体的 `it('case', …)` / `test('case', …)`。标题用单引号或双引号，不用转义或模板字符串；允许直接嵌套的同形 `describe`。注释、字符串、JSX 纯文本以及其他代码块中的同名文本不替代对应节点。
+- `.skip`、`.only`、测试上的 `.todo` 仍可定位**源码声明**，不是运行证据。动态名称、`.each`、条件/包装注册不展开；无法确认的映射报缺失/不支持，不从别的 suite 借节点。
+- 只用 TypeScript 的语法树和注释 token，不编译、不加载映射文件或 Vitest 配置。Web 映射需要 `node.exe` 和可信的 TypeScript 安装。默认使用 checker 所在主库下 `CPA-Manager-Plus-ex/node_modules/typescript/lib/typescript.js`；独立 worktree 可通过 `CPA_L1_TYPESCRIPT` 指定受信任的已安装 `typescript/lib/typescript.js` 的绝对路径。不会从被检查的 checkout 自动加载模块或安装依赖；解析器不可用时报告失败。运行 `ForkRequirements.Tests.ps1` 同样需要这个解析器及下文的 `python.exe`。
 
 ### Python unittest 与 PowerShell
 
@@ -104,7 +105,7 @@ ops/tests/Example.Tests.ps1::pester:restores the old binary
 ops/tests/refresh-qwen-quota.test.ps1::case:BudgetMaximum
 ```
 
-- `unittest:` 指向 `.py` 文件内顶层 `class Name(unittest.TestCase):`（单行类头）下直接以空格缩进的 `def test…(...)`；不解析别名、继承、动态装饰或模块导入。
+- `unittest:` 指向 `.py` 文件内顶层 `class Name(unittest.TestCase):` 下直接声明的 `def test…(...)`。使用 `python.exe` 的标准库 AST 和 tokenizer，不导入脚本、不解析别名/继承或求值装饰器。
 - `pester:` 指向 `.Tests.ps1` 内唯一的 `It 'literal title' { … }`（也可用无插值双引号）。用 PowerShell 源码解析器找命令，不加载脚本、不导入 Pester，也不做实际收集。
 - `case:` 指向独立 `.test.ps1` 脚本的顶层 `param` 中 `$Case` 的 `[ValidateSet(...)]` 字面量选项。Qwen 各选项仍需按实际 `-Case` 参数执行并核对结果，不以出现选项名或脚本退出代替该 case 的执行证据。
 
@@ -134,7 +135,7 @@ tests: hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:<It 标题>
 # fork-requirement: OCODE-13
 ```
 
-标记按 ID 精确匹配；`CORE-06` 不会匹配 `CORE-060`。同一个文件映射多条需求时，每条 ID 各写一个标记。标记可以放在文件头或测试函数上方，位置不限。L1 只要求“映射测试文件内存在标记”，不要求标记紧挨测试函数。
+标记按 ID 精确匹配；`CORE-06` 不会匹配 `CORE-060`。同一个文件映射多条需求时，每条 ID 各写一个标记。标记可以放在文件头或测试函数上方，不必紧挨测试函数。前端、Python 和 PowerShell 标记按语言注释识别，字符串、文档字符串、here-string 和 JSX 纯文本不算。
 
 ## 4. `forbid` 怎么写
 
@@ -157,7 +158,7 @@ tests: hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:<It 标题>
 - 不要写会匹配注册表自身的模式：校验器已排除 `docs/fork/requirements.json` 和 `docs/fork/REQUIREMENTS.md`，但其他 fork 文档仍会被扫描。
 - 表格型回退必须靠 `forbid` 兜底：上游把 fork 加的那几行整块覆盖时，行为测试可能随表一起消失，静态模式仍能命中。
 - 在役 P0 至少 1 条有效且非空的 `forbid`；退役 P0 可用空数组。`forbid` 字段仍必填。
-- 正则使用 .NET 语法；无效正则会作为该需求的失败报出。扫描范围是本仓 `git ls-files` 跟踪且存在的文本文件（非 Git 夹具则递归现有文件），不跟随 reparse point 或嵌套仓库，跳过 `.git`、`node_modules` 和常见二进制扩展名。命中报告仓库相对路径与行号。
+- 正则使用 .NET 语法；无效正则会作为该需求的失败报出。扫描范围是本仓 `git ls-files -z` 跟踪且存在的文本文件（路径按 UTF-8 解码，不依赖 `core.quotePath`）（非 Git 夹具则递归现有文件），不跟随 reparse point 或嵌套仓库，跳过 `.git`、`node_modules` 和常见二进制扩展名。命中报告仓库相对路径与行号。
 
 ## 5. `retired` 怎么标
 

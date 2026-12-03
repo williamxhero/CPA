@@ -5,8 +5,9 @@
 .DESCRIPTION
     Every test builds a throw-away child repository under $env:TEMP with a
     docs/fork/requirements.json registry, a Go test, a front-end test, a
-    protected file and a retired requirement. No child repository from the
-    workspace is read and no compiler or test runner is invoked.
+    protected file and a retired requirement. The checker reads no child
+    source from the workspace and never runs the mapped tests. It uses Node
+    with a trusted TypeScript installation and Python for syntax inspection.
 
     Run with: powershell -File ops\tests\run-tests.ps1
 #>
@@ -123,14 +124,28 @@ describe('sample suite', () => {
         GoPath       = $goPath
         GoTestPath   = $goTestPath
         WebTestPath  = $webTestPath
+        Junctions   = [Collections.Generic.List[string]]::new()
     }
 }
 
 function Remove-ForkRequirementsFixture {
     param($Fixture)
     if ($Fixture -and (Test-Path -LiteralPath $Fixture.Root)) {
-        Remove-Item -LiteralPath $Fixture.Root -Recurse -Force
+        foreach ($link in $Fixture.Junctions) {
+            # Never recurse until the fixture junctions have been unlinked.
+            $item = Get-Item -LiteralPath $link -Force -ErrorAction Stop
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Not a junction: $link" }
+            [IO.Directory]::Delete($link)
+            if (Test-Path -LiteralPath $link) { throw "Junction still exists: $link" }
+        }
+        Remove-Item -LiteralPath $Fixture.Root -Recurse -Force -ErrorAction Stop
     }
+}
+
+function New-ForkFixtureJunction {
+    param($Fixture, [string]$Path, [string]$Target)
+    New-Item -ItemType Junction -Path $Path -Target $Target -ErrorAction Stop | Out-Null
+    $Fixture.Junctions.Add($Path)
 }
 
 function Invoke-ForkRequirementsChecker {
@@ -156,14 +171,44 @@ function Invoke-ForkRequirementsChecker {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    $info.RedirectStandardInput = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $info.StandardErrorEncoding = [Text.Encoding]::UTF8
     $process = [Diagnostics.Process]::Start($info)
     try {
+        $process.StandardInput.Close()
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         $process.WaitForExit()
         return [pscustomobject]@{
             ExitCode = $process.ExitCode
             Output = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+        }
+    }
+    finally { $process.Dispose() }
+}
+
+function Invoke-ForkFixtureGit {
+    param([string]$Directory, [string[]]$Arguments)
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = (Get-Command git.exe -CommandType Application).Source
+    $info.WorkingDirectory = $Directory
+    $info.Arguments = (@('-c', 'core.hooksPath=NUL') + $Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+    $info.EnvironmentVariables['GCM_INTERACTIVE'] = 'Never'
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw "Fixture git $($info.Arguments) exit=$($process.ExitCode): $($stderr.GetAwaiter().GetResult()) $($stdout.GetAwaiter().GetResult())"
         }
     }
     finally { $process.Dispose() }
@@ -273,6 +318,31 @@ Describe 'check-fork-requirements.ps1' {
         ($failures.file | Select-Object -Unique) | Should Be 'internal/sample/sample.go:2'
     }
 
+    It 'reports the sole tracked word-boundary match in a Unicode path regardless of quotePath' {
+        $fixture = $script:fixture
+        Set-ForkRequirementField $fixture forbid @('\bofficial_balance\b')
+        Invoke-ForkFixtureGit $fixture.Repo @('init', '--quiet')
+        $name = 'guard-' + [char]0x6838 + '.txt'
+        $path = Write-ForkFixtureFile $fixture.Repo $name "heading`nunofficial_balance_suffix`n"
+        $spaced = Write-ForkFixtureFile $fixture.Repo 'guard with spaces.txt' "heading`nunofficial_balance_suffix`n"
+        Invoke-ForkFixtureGit $fixture.Repo @('add', '--', $name, 'guard with spaces.txt')
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        [IO.File]::WriteAllText($path, "heading`nofficial_balance`n")
+        foreach ($setting in 'true', 'false') {
+            Invoke-ForkFixtureGit $fixture.Repo @('config', 'core.quotePath', $setting)
+            Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' "${name}:2" 'forbid pattern matched'
+        }
+        [IO.File]::WriteAllText($path, "heading`nunofficial_balance_suffix`n")
+        [IO.File]::WriteAllText($spaced, "heading`nofficial_balance`n")
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' 'guard with spaces.txt:2' 'forbid pattern matched'
+        [IO.File]::WriteAllText($spaced, "heading`nunofficial_balance_suffix`n")
+        $leadingBom = [string][char]0xfeff + 'guard.txt'
+        $null = Write-ForkFixtureFile $fixture.Repo $leadingBom "heading`nofficial_balance`n"
+        Invoke-ForkFixtureGit $fixture.Repo @('rm', '--cached', '-f', '--', $name, 'guard with spaces.txt')
+        Invoke-ForkFixtureGit $fixture.Repo @('add', '--', $leadingBom)
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' "${leadingBom}:2" 'forbid pattern matched'
+    }
+
     It 'fails when the rendered view is stale' {
         $render = Invoke-ForkRequirementsChecker -RepoPath $script:fixture.Repo -Render
         $render.ExitCode | Should Be 0
@@ -283,6 +353,20 @@ Describe 'check-fork-requirements.ps1' {
         $result.ExitCode | Should Not Be 0
         $result.Output | Should Match 'FIX-01'
         $result.Output | Should Match 'reason=rendered view is stale'
+    }
+
+    It 'accepts CRLF but reports extra and missing trailing newlines as stale' {
+        $fixture = $script:fixture
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        $view = [IO.File]::ReadAllText($fixture.RenderPath)
+        [IO.File]::WriteAllText($fixture.RenderPath, $view.Replace("`n", "`r`n"))
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo).ExitCode | Should Be 0
+        foreach ($modified in @(($view + "`n`n"), $view.Substring(0, $view.Length - 1))) {
+            [IO.File]::WriteAllText($fixture.RenderPath, $modified)
+            Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' 'docs/fork/REQUIREMENTS.md' 'rendered view is stale'
+        }
+        [IO.File]::WriteAllText($fixture.RenderPath, $view, [Text.UTF8Encoding]::new($true))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' 'docs/fork/REQUIREMENTS.md' 'rendered view is stale'
     }
 
     It 'fails with the repository and path when the registry is missing' {
@@ -392,6 +476,25 @@ class OtherTests(unittest.TestCase):
         Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' $file 'test node not found in source'
     }
 
+    It 'requires a Python comment rather than a marker line in a triple-quoted string' {
+        $fixture = $script:fixture
+        $file = 'ops/test_deploy.py'
+        Set-ForkRequirementField $fixture tests @("${file}::unittest:DeploymentTests.test_rollback")
+        $source = @'
+"""A docstring, not a marker:
+# fork-requirement: FIX-01
+"""
+import unittest
+class DeploymentTests(unittest.TestCase):
+    def test_rollback(self):
+        raise AssertionError('must not execute at L1')
+'@
+        $testFile = Write-ForkFixtureFile $fixture.Repo $file "# fork-requirement: FIX-01`n$source"
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        [IO.File]::WriteAllText($testFile, $source)
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' $file 'fork-requirement marker missing'
+    }
+
     It 'maps a Qwen script Case declared by ValidateSet and rejects a removed case' {
         $fixture = $script:fixture
         $file = 'ops/tests/refresh-qwen-quota.test.ps1'
@@ -464,6 +567,26 @@ Describe 'Core deployment' {
         $foreign.reason | Should Match '^hub path not allowed'
     }
 
+    It 'requires a PowerShell comment instead of a here-string marker in the CORE-15 hub test' {
+        $fixture = $script:fixture
+        $hub = Join-Path $fixture.Root 'separate/hub'
+        $file = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
+        Set-ForkRequirementField $fixture id 'CORE-15'
+        Set-ForkRequirementField $fixture tests @("hub:${file}::pester:rolls back")
+        $decoy = @"
+`$snippet = @'
+# fork-requirement: CORE-15
+'@
+Describe 'Core deployment' {
+    It 'rolls back' { throw 'must not execute at L1' }
+}
+"@
+        $testFile = Write-ForkFixtureFile $hub $file "# fork-requirement: CORE-15`n$decoy"
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Render).ExitCode | Should Be 0
+        [IO.File]::WriteAllText($testFile, $decoy)
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' "hub:$file" 'fork-requirement marker missing'
+    }
+
     It 'rejects local traversal and absolute test paths even when the external targets exist' {
         $fixture = $script:fixture
         $path = Write-ForkFixtureFile $fixture.Root 'outside/guard_test.go' "// fork-requirement: FIX-01`nfunc TestEscape(t *testing.T) {}"
@@ -480,6 +603,77 @@ Describe 'Core deployment' {
         $result = Invoke-ForkRequirementsChecker -RepoPath all -HubPath (Join-Path $script:fixture.Root 'missing-hub')
         $result.ExitCode | Should Be 2
         $result.Output | Should Match 'no CPA-\* directories found under HubPath'
+    }
+
+    It 'rejects a CPA junction under all and leaves the external view unchanged' {
+        $fixture = $script:fixture
+        $hub = Join-Path $fixture.Root 'hub'
+        [void][IO.Directory]::CreateDirectory($hub)
+        $link = Join-Path $hub 'CPA-LinkedOutside'
+        New-ForkFixtureJunction $fixture $link $fixture.Repo
+        [IO.File]::WriteAllText($fixture.RenderPath, 'external sentinel')
+        $result = Invoke-ForkRequirementsChecker -RepoPath all -HubPath $hub -Render -Json
+        [IO.File]::ReadAllText($fixture.RenderPath) | Should Be 'external sentinel'
+        Assert-ForkFailure $result '-' $link 'path must stay inside'
+        $result = Invoke-ForkRequirementsChecker -RepoPath $link -Render -Json
+        [IO.File]::ReadAllText($fixture.RenderPath) | Should Be 'external sentinel'
+        Assert-ForkFailure $result '-' $link 'path must stay inside'
+    }
+
+    It 'does not render through a reparse-point destination directory or leaf' {
+        $fixture = $script:fixture
+        $outside = Join-Path $fixture.Root 'outside'
+        $docs = Join-Path $fixture.Repo 'docs'
+        Move-Item -LiteralPath $docs -Destination $outside
+        New-ForkFixtureJunction $fixture $docs $outside
+        $view = Write-ForkFixtureFile $outside 'fork/REQUIREMENTS.md' 'external sentinel'
+        $result = Invoke-ForkRequirementsChecker -RepoPath all -HubPath $fixture.Root -Render -Json
+        [IO.File]::ReadAllText($view) | Should Be 'external sentinel'
+        $result.ExitCode | Should Be 1
+        $failures = ($result.Output | ConvertFrom-Json).repositories[0].failures
+        ($failures.file -join ', ') | Should Be 'docs/fork/requirements.json, docs/fork/REQUIREMENTS.md'
+        @($failures | Where-Object { $_.reason -like 'path must stay inside*' }).Count | Should Be 2
+
+        $repo = Join-Path $fixture.Root 'explicit'
+        $fork = Join-Path $repo 'docs/fork'
+        [void][IO.Directory]::CreateDirectory($fork)
+        Copy-Item -LiteralPath (Join-Path $outside 'fork/requirements.json') -Destination $fork
+        New-ForkFixtureJunction $fixture (Join-Path $fork 'REQUIREMENTS.md') $outside
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $repo -Render -Json) '-' 'docs/fork/REQUIREMENTS.md' 'path must stay inside'
+    }
+
+    It 'rejects reparse ancestors of explicitly selected repository and all hub paths' {
+        $fixture = $script:fixture
+        $outside = Join-Path $fixture.Root 'outside'
+        [void][IO.Directory]::CreateDirectory((Join-Path $outside 'hub'))
+        Move-Item -LiteralPath $fixture.Repo -Destination (Join-Path $outside 'hub')
+        $link = Join-Path $fixture.Root 'link'
+        New-ForkFixtureJunction $fixture $link $outside
+        $hub = Join-Path $link 'hub'
+        $repo = Join-Path $hub 'CPA-Fixture'
+        $view = Write-ForkFixtureFile $outside 'hub/CPA-Fixture/docs/fork/REQUIREMENTS.md' 'external sentinel'
+        $explicit = Invoke-ForkRequirementsChecker -RepoPath $repo -Render -Json
+        $all = Invoke-ForkRequirementsChecker -RepoPath all -HubPath $hub -Render -Json
+        [IO.File]::ReadAllText($view) | Should Be 'external sentinel'
+        Assert-ForkFailure $explicit '-' $repo 'path must stay inside'
+        Assert-ForkFailure $all '-' $hub 'path must stay inside'
+    }
+
+    It 'renders a real linked Git worktree selected by all or by explicit path' {
+        $fixture = $script:fixture
+        $hub = Join-Path $fixture.Root 'hub'
+        [void][IO.Directory]::CreateDirectory($hub)
+        $linked = Join-Path $hub 'CPA-LinkedWorktree'
+        Invoke-ForkFixtureGit $fixture.Repo @('init', '--quiet')
+        Invoke-ForkFixtureGit $fixture.Repo @('add', '--', '.')
+        Invoke-ForkFixtureGit $fixture.Repo @('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture')
+        Invoke-ForkFixtureGit $fixture.Repo @('worktree', 'add', '--detach', '--quiet', $linked)
+        try {
+            (Test-Path -LiteralPath (Join-Path $linked '.git') -PathType Leaf) | Should Be $true
+            (Invoke-ForkRequirementsChecker -RepoPath all -HubPath $hub -Render).ExitCode | Should Be 0
+            (Invoke-ForkRequirementsChecker -RepoPath $linked).ExitCode | Should Be 0
+        }
+        finally { Invoke-ForkFixtureGit $fixture.Repo @('worktree', 'remove', '--force', $linked) }
     }
 
     It 'does not cross a nested repository for forbid or local mappings' {
@@ -541,6 +735,36 @@ it('renders sample', () => {})
         Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render -Json) 'FIX-02' $file 'test node not found in source'
         Set-ForkRequirementField $fixture tests @("${file}::sample suite > nested > renders sample") -Index 1
         (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+    }
+
+    It 'does not confuse JSX pre text with a real nested Vitest declaration' {
+        $fixture = $script:fixture
+        $file = 'web/src/sample.test.tsx'
+        Set-ForkRequirementField $fixture tests @("${file}::outer > inner > chosen") -Index 1
+        Set-ForkRequirementField $fixture files @($file) -Index 1
+        $source = @'
+/* fork-requirement: FIX-02 */
+import { describe, it } from 'vitest'
+describe('outer', () => {
+  describe('inner', () => {
+    const example = <pre>
+      it('chosen')
+    </pre>
+    it('chosen', () => { throw new Error('must not execute at L1') })
+  })
+})
+'@
+        $testFile = Write-ForkFixtureFile $fixture.Repo $file ($source -creplace '(?ms)^    const example = <pre>.*?</pre>\r?\n', '')
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        [IO.File]::WriteAllText($testFile, ($source -creplace '(?m)^    it\(.+\r?$', ''))
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-02' $file 'test node not found in source'
+        [IO.File]::WriteAllText($testFile, $source)
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo).ExitCode | Should Be 0
+        $fakeMarker = $source.Replace('/* fork-requirement: FIX-02 */', '').Replace("it('chosen')", '/* fork-requirement: FIX-02 */')
+        [IO.File]::WriteAllText($testFile, $fakeMarker)
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-02' $file 'fork-requirement marker missing'
+        [IO.File]::WriteAllText($testFile, $fakeMarker.Replace('/* fork-requirement: FIX-02 */', '{/* fork-requirement: FIX-02 */}'))
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo).ExitCode | Should Be 0
     }
 
     It 'emits parseable JSON with repository and failure details' {

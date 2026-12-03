@@ -21,6 +21,8 @@
 !/ops/catalog-seal-repair.ps1
 !/ops/catalog-identity-guard.ps1
 !/ops/check-fork-requirements.ps1
+!/ops/read-fork-web-test.cjs
+!/ops/read-fork-unittest.py
 !/ops/repair-catalog-identity-window.ps1
 !/ops/lib/
 !/ops/lib/*
