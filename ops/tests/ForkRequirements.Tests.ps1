@@ -141,23 +141,56 @@ function Invoke-ForkRequirementsChecker {
         [switch]$Json
     )
 
-    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script:checker)
+    $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:checker)
     if ($RepoPath) { $arguments += @('-RepoPath', $RepoPath) }
     if ($Render) { $arguments += '-Render' }
     if ($SelfTest) { $arguments += '-SelfTest' }
     if ($Json) { $arguments += '-Json' }
 
-    $output = & powershell.exe @arguments 2>&1 | Out-String
-    $exitCode = $LASTEXITCODE
-    return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = Join-Path $PSHOME 'powershell.exe'
+    $info.Arguments = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Output = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+        }
+    }
+    finally { $process.Dispose() }
 }
 
-function Set-ForkRequirementTitle {
-    param($Fixture, [string]$Field, [string]$Value)
+function Set-ForkRequirementField {
+    param($Fixture, [string]$Field, $Value, [int]$Index = 0)
     $json = [IO.File]::ReadAllText($Fixture.RegistryPath) | ConvertFrom-Json
-    $json.requirements[0].$Field = $Value
-    $utf8 = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText($Fixture.RegistryPath, (($json | ConvertTo-Json -Depth 12) + "`n"), $utf8)
+    $json.requirements[$Index].$Field = $Value
+    [IO.File]::WriteAllText($Fixture.RegistryPath, ($json | ConvertTo-Json -Depth 12))
+}
+
+function Write-ForkFixtureFile {
+    param([string]$Root, [string]$Path, [string]$Text)
+    $fullPath = Join-Path $Root $Path
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $fullPath)) | Out-Null
+    [IO.File]::WriteAllText($fullPath, $Text)
+    return $fullPath
+}
+
+function Assert-ForkFailure {
+    param($Result, [string]$Id, [string]$File, [string]$Reason)
+    $Result.ExitCode | Should Be 1
+    $summary = $Result.Output | ConvertFrom-Json
+    $summary.failureCount | Should Be 1
+    $failure = $summary.repositories[0].failures[0]
+    $failure.id | Should Be $Id
+    $failure.file | Should Be $File
+    $failure.reason | Should Match ('^' + [regex]::Escape($Reason))
 }
 
 Describe 'check-fork-requirements.ps1' {
@@ -223,11 +256,26 @@ Describe 'check-fork-requirements.ps1' {
         $result.Output | Should Match 'sample\.go:\d+'
     }
 
+    It 'runs forbid regexes as written, including word boundaries, character classes and escapes' {
+        $fixture = $script:fixture
+        Set-ForkRequirementField $fixture forbid @('\bofficial_balance\b', 'legacy[0-9]FEATURE', 'prefix\x5Froute')
+        Set-ForkRequirementField $fixture forbid @('(?i)obsolete(?-i:Route)') -Index 1
+        [IO.File]::WriteAllText($fixture.GoPath, "official_balances legacyXFEATURE prefix-route OBSOLETEROUTE`n")
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+
+        [IO.File]::AppendAllText($fixture.GoPath, "official_balance legacy7FEATURE prefix_route OBSOLETERoute`n")
+        $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json
+        $result.ExitCode | Should Be 1
+        $failures = ($result.Output | ConvertFrom-Json).repositories[0].failures
+        ($failures.reason -join '; ') | Should Be 'forbid pattern matched: \bofficial_balance\b; forbid pattern matched: legacy[0-9]FEATURE; forbid pattern matched: prefix\x5Froute; forbid pattern matched: (?i)obsolete(?-i:Route)'
+        ($failures.file | Select-Object -Unique) | Should Be 'internal/sample/sample.go:2'
+    }
+
     It 'fails when the rendered view is stale' {
         $render = Invoke-ForkRequirementsChecker -RepoPath $script:fixture.Repo -Render
         $render.ExitCode | Should Be 0
 
-        Set-ForkRequirementTitle -Fixture $script:fixture -Field 'contract' -Value 'Changed contract that needs a re-render.'
+        Set-ForkRequirementField -Fixture $script:fixture -Field 'contract' -Value 'Changed contract that needs a re-render.'
 
         $result = Invoke-ForkRequirementsChecker -RepoPath $script:fixture.Repo
         $result.ExitCode | Should Not Be 0
@@ -243,6 +291,49 @@ Describe 'check-fork-requirements.ps1' {
         $result.Output | Should Match 'CPA-Fixture'
         $result.Output | Should Match 'requirements registry missing'
         $result.Output | Should Match 'requirements\.json'
+    }
+
+    It 'rejects an empty requirements array even with Render' {
+        [IO.File]::WriteAllText($script:fixture.RegistryPath, '{"requirements":[]}')
+        $result = Invoke-ForkRequirementsChecker -RepoPath $script:fixture.Repo -Render -Json
+        $result.ExitCode | Should Be 1
+        $failure = ($result.Output | ConvertFrom-Json).repositories[0].failures[0]
+        $failure.file | Should Be 'docs/fork/requirements.json'
+        $failure.reason | Should Be 'requirements must not be empty'
+    }
+
+    It 'reports an empty ID by row and rejects lowercase and non-ASCII IDs' {
+        $fixture = $script:fixture
+        Set-ForkRequirementField $fixture id ''
+        Set-ForkRequirementField $fixture id 'fix-02' -Index 1
+        Set-ForkRequirementField $fixture id ('FIX-0' + [char]0x0663) -Index 2
+        $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render -Json
+        $result.ExitCode | Should Be 1
+        $failures = ($result.Output | ConvertFrom-Json).repositories[0].failures
+        $failures[0].id | Should Be '(requirement #1)'
+        $failures[0].file | Should Be 'docs/fork/requirements.json'
+        $failures[0].reason | Should Be 'invalid id: must not be empty'
+        ($failures | Where-Object { $_.reason -like 'invalid id:*expected*' }).Count | Should Be 2
+    }
+
+    It 'requires a forbid rule for an active P0 but not a retired P0' {
+        $fixture = $script:fixture
+        Set-ForkRequirementField $fixture priority 'P0' -Index 3
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Render).ExitCode | Should Be 0
+        Set-ForkRequirementField $fixture forbid @()
+        $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json
+        $result.ExitCode | Should Be 1
+        $failures = ($result.Output | ConvertFrom-Json).repositories[0].failures
+        $failures.Count | Should Be 1
+        $failures[0].id | Should Be 'FIX-01'
+        $failures[0].reason | Should Be 'forbid must not be empty: active P0 requires at least one pattern'
+
+        $json = [IO.File]::ReadAllText($fixture.RegistryPath) | ConvertFrom-Json
+        $json.requirements[0].PSObject.Properties.Remove('forbid')
+        [IO.File]::WriteAllText($fixture.RegistryPath, ($json | ConvertTo-Json -Depth 12))
+        $missing = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json
+        $missing.ExitCode | Should Be 1
+        ($missing.Output | ConvertFrom-Json).repositories[0].failures[0].reason | Should Be 'missing field: forbid'
     }
 
     It 'fails a P2 requirement with no tests unless notes carry a manual reason' {

@@ -7,7 +7,7 @@
     in each child repository. This checker validates the registry without
     compiling or running the mapped tests:
 
-      * id is unique and matches ^[A-Z]+-\d\d$
+      * id is unique and matches \A[A-Z]+-[0-9]{2}\z
       * priority is P0, P1 or P2
       * tests are present (P2 may be empty only with a manual: reason in notes)
       * every test node exists in the source (grep)
@@ -87,32 +87,6 @@ function Test-IsRetired {
     param($Requirement)
     $property = $Requirement.PSObject.Properties['retired']
     return [bool]($property -and ($Requirement.retired -eq $true))
-}
-
-function Get-ForbidLiteral {
-    param([string]$Pattern)
-
-    $text = $Pattern
-    $ignoreCase = $false
-    while ($true) {
-        $option = [regex]::Match($text, '^\(\?([imsx\-]+)\)')
-        if (-not $option.Success) { break }
-        if ($option.Groups[1].Value -match 'i') { $ignoreCase = $true }
-        $text = $text.Substring($option.Length)
-    }
-
-    # An alternation or optional quantifier can make an extracted literal
-    # non-compulsory. Skip the prefilter in that case; correctness first.
-    if ($text -match '[|?*]') { return $null }
-    if ($text -match '\{0[,}]') { return $null }
-
-    $best = ''
-    foreach ($candidate in [regex]::Matches($text, '[A-Za-z0-9_./:@-]{4,}')) {
-        if ($candidate.Value.Length -gt $best.Length) { $best = $candidate.Value }
-    }
-    if ($best.Length -lt 4) { return $null }
-
-    return [pscustomobject]@{ Text = $best; IgnoreCase = $ignoreCase }
 }
 
 function Get-LineNumber {
@@ -205,16 +179,6 @@ function Find-ForbidMatches {
 
         foreach ($rule in $Rules) {
             if ($rule.Reported) { continue }
-
-            if ($rule.Literal) {
-                $comparison = if ($rule.Literal.IgnoreCase) {
-                    [StringComparison]::OrdinalIgnoreCase
-                }
-                else {
-                    [StringComparison]::Ordinal
-                }
-                if ($text.IndexOf($rule.Literal.Text, $comparison) -lt 0) { continue }
-            }
 
             try {
                 $match = $rule.Regex.Match($text)
@@ -486,6 +450,10 @@ function Test-Repository {
     }
 
     $requirements = @($document.requirements)
+    if ($requirements.Count -eq 0) {
+        Add-Failure $failures '-' $script:RegistryRelativePath 'requirements must not be empty'
+        return $result
+    }
     $result.requirementCount = $requirements.Count
     $seenIds = @{}
     $forbidRules = New-Object System.Collections.ArrayList
@@ -494,17 +462,21 @@ function Test-Repository {
         $requirement = $requirements[$index]
         $properties = @($requirement.PSObject.Properties.Name)
         $id = if ($properties -contains 'id') { [string]$requirement.id } else { '' }
-        $displayId = if ($id) { $id } else { "(requirement #$($index + 1))" }
+        $displayId = if (-not [string]::IsNullOrWhiteSpace($id)) { $id } else { "(requirement #$($index + 1))" }
 
         foreach ($field in $script:RequiredFields) {
             if ($properties -notcontains $field) {
                 Add-Failure $failures $displayId $script:RegistryRelativePath "missing field: $field"
             }
         }
-        if (-not $id) { continue }
-
-        if ($id -notmatch '^[A-Z]+-\d\d$') {
-            Add-Failure $failures $id $script:RegistryRelativePath "invalid id: '$id' (expected ^[A-Z]+-\d\d$)"
+        if ($properties -notcontains 'id') { continue }
+        if ([string]::IsNullOrWhiteSpace($id)) {
+            Add-Failure $failures $displayId $script:RegistryRelativePath 'invalid id: must not be empty'
+            continue
+        }
+        if ($requirement.id -isnot [string] -or $id -cnotmatch '\A[A-Z]+-[0-9]{2}\z') {
+            Add-Failure $failures $id $script:RegistryRelativePath "invalid id: '$id' (expected \A[A-Z]+-[0-9]{2}\z)"
+            continue
         }
         if ($seenIds.ContainsKey($id)) {
             Add-Failure $failures $id $script:RegistryRelativePath "duplicate id: '$id'"
@@ -611,6 +583,9 @@ function Test-Repository {
         if ($properties -contains 'forbid') {
             if ($requirement.forbid -is [System.Array]) {
                 $forbidPatterns = @($requirement.forbid)
+                if (-not $retired -and $priority -eq 'P0' -and $forbidPatterns.Count -eq 0) {
+                    Add-Failure $failures $id $script:RegistryRelativePath 'forbid must not be empty: active P0 requires at least one pattern'
+                }
             }
             else {
                 $forbidPatterns = @()
@@ -618,22 +593,21 @@ function Test-Repository {
             }
             foreach ($patternValue in $forbidPatterns) {
                 $pattern = [string]$patternValue
+                if ($patternValue -isnot [string]) {
+                    Add-Failure $failures $id $script:RegistryRelativePath 'forbid pattern must be a string'
+                    continue
+                }
                 if ([string]::IsNullOrWhiteSpace($pattern)) {
                     Add-Failure $failures $id $script:RegistryRelativePath 'empty forbid pattern'
                     continue
                 }
-                $literal = Get-ForbidLiteral -Pattern $pattern
                 try {
-                    $options = [System.Text.RegularExpressions.RegexOptions]::Multiline
-                    if ($literal -and $literal.IgnoreCase) {
-                        $options = $options -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-                    }
-                    $regex = New-Object System.Text.RegularExpressions.Regex($pattern, $options, [TimeSpan]::FromSeconds(2))
+                    # Do not infer literals or options from a regex's source text.
+                    $regex = [regex]::new($pattern, [Text.RegularExpressions.RegexOptions]::Multiline, [TimeSpan]::FromSeconds(2))
                     $forbidRules.Add([pscustomobject]@{
                             Id       = $id
                             Pattern  = $pattern
                             Regex    = $regex
-                            Literal  = $literal
                             Reported = $false
                         }) | Out-Null
                 }

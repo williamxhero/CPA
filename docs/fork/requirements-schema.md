@@ -36,13 +36,13 @@ powershell -File ops\check-fork-requirements.ps1 -RepoPath all -Json
 }
 ```
 
-`requirements` 必须是数组。数组顺序就是渲染顺序；同一 ID 不得重复。ID 稳定、不复用；需求退役时保留条目并标记 `retired: true`。
+`requirements` 必须是非空数组。数组顺序就是渲染顺序；同一 ID 不得重复。ID 稳定、不复用；需求退役时保留条目并标记 `retired: true`。
 
 ## 2. 字段语义
 
 | 字段 | 类型 | 必填 | 语义 |
 | --- | --- | --- | --- |
-| `id` | string | 是 | 稳定标识，匹配 `^[A-Z]+-\d\d$`，例如 `CORE-01`、`CPAMP-24`。退役后也不删除、不复用。 |
+| `id` | string | 是 | 稳定标识，必须是大写 ASCII 字母、连字符和两位 ASCII 数字（`\A[A-Z]+-[0-9]{2}\z`），例如 `CORE-01`、`CPAMP-24`。退役后也不删除、不复用。 |
 | `title` | string | 是 | 一句话名称，给人看的短标题。 |
 | `priority` | string | 是 | `P0`、`P1` 或 `P2`。退役条目也保留原优先级。 |
 | `contract` | string | 是 | 行为契约：合并上游后必须仍然成立的可观察结果。写结论，不写实现步骤。 |
@@ -125,11 +125,11 @@ web/src/routes/accessNavigation.test.ts::accessNavigation > keeps the fork group
 
 原则：
 
-- 优先包含一个足够长的字面量（例如旧路由、旧常量名），L1 会先用字面量预筛，再跑正则。
+- L1 直接运行所写的 .NET 正则（多行模式、单次匹配有超时），不从正则推导字面量预筛。
 - 用 `(?i)` 处理大小写；用 `\\b` 防止子串误伤。
 - 不要写会匹配注册表自身的模式：校验器已排除 `docs/fork/requirements.json` 和 `docs/fork/REQUIREMENTS.md`，但其他 fork 文档仍会被扫描。
 - 表格型回退必须靠 `forbid` 兜底：上游把 fork 加的那几行整块覆盖时，行为测试可能随表一起消失，静态模式仍能命中。
-- P0 建议至少 1 条 `forbid`；本 ticket 的 L1 不强制数量，但后续注册表应遵守。
+- 在役 P0 至少 1 条有效且非空的 `forbid`；退役 P0 可用空数组。`forbid` 字段仍必填。
 - 正则使用 .NET 语法；无效正则会作为该需求的失败报出。扫描范围是 `git ls-files` 跟踪的文件（非 git 夹具则递归现有文件），跳过 `.git`、`node_modules` 和常见二进制扩展名。命中报告仓库相对路径与行号。
 
 ## 5. `retired` 怎么标
