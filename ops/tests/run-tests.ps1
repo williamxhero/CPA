@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Run the resource catalog identity test suite and exit with its failure count.
+    Run the offline operations test suite and exit with its failure count.
 
 .DESCRIPTION
     Uses Pester 3.4 (the version shipped with Windows PowerShell 5.1). Exit code
@@ -22,7 +22,8 @@ if (-not $Path) {
         (Join-Path $PSScriptRoot 'CatalogIdentity.Tests.ps1'),
         (Join-Path $PSScriptRoot 'CatalogGuardHook.Tests.ps1'),
         (Join-Path $PSScriptRoot 'CatalogWindow.Tests.ps1'),
-        (Join-Path $PSScriptRoot 'ForkRequirements.Tests.ps1')
+        (Join-Path $PSScriptRoot 'ForkRequirements.Tests.ps1'),
+        (Join-Path $PSScriptRoot 'DeployLocalCpaCore.Tests.ps1')
     )
 }
 foreach ($file in @($Path)) {

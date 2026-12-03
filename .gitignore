@@ -36,6 +36,7 @@
 !/ops/tests/CatalogGuardHook.Tests.ps1
 !/ops/tests/CatalogWindow.Tests.ps1
 !/ops/tests/ForkRequirements.Tests.ps1
+!/ops/tests/DeployLocalCpaCore.Tests.ps1
 !/ops/tests/run-tests.ps1
 
 # Ops documentation (written by a later ticket)
