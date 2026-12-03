@@ -117,7 +117,7 @@ files: hub:ops/tests/DeployLocalCpaCore.Tests.ps1
 tests: hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:<It 标题>
 ```
 
-仅 `CORE-15` 可使用这两个精确路径；`tests` 只允许上述 Pester 文件和 `pester:` 节点。Pester 路径是后续 CORE-15 测试的约定，本 ticket 不新增部署测试。`hub:` 默认在 checker 所在的可信主库 checkout 下解析；可通过 `-HubPath <可信主库路径>` 显式指定，不依据 `-RepoPath` 的相邻目录猜测。测试标记同样必须位于主库被映射的测试文件。`forbid` 只扫描被检查的子库，不跟随 `hub:`。
+仅 `CORE-15` 可使用这两个精确路径；`tests` 只允许上述 Pester 文件和 `pester:` 节点。`hub:` 默认在 checker 所在的可信主库 checkout 下解析；可通过 `-HubPath <可信主库路径>` 显式指定，不依据 `-RepoPath` 的相邻目录猜测。测试标记同样必须位于主库被映射的测试文件。在役 `CORE-15` 必须在 `files` 中登记上述部署脚本；其 `forbid` 正则只检查该文件，不扫描 Pester 文件、主库其他文件或 Core 源码。命中报告 `hub:ops/deploy-local-cpa-core.ps1:<行号>`。不会沿链接或 reparse point 读取该文件，也不会跟随其他 `files` 或 `tests` 锚点。
 
 ### `fork-requirement` 标记
 
@@ -158,7 +158,7 @@ tests: hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:<It 标题>
 - 不要写会匹配注册表自身的模式：校验器已排除 `docs/fork/requirements.json` 和 `docs/fork/REQUIREMENTS.md`，但其他 fork 文档仍会被扫描。
 - 表格型回退必须靠 `forbid` 兜底：上游把 fork 加的那几行整块覆盖时，行为测试可能随表一起消失，静态模式仍能命中。
 - 在役 P0 至少 1 条有效且非空的 `forbid`；退役 P0 可用空数组。`forbid` 字段仍必填。
-- 正则使用 .NET 语法；无效正则会作为该需求的失败报出。扫描范围是本仓 `git ls-files -z` 跟踪且存在的文本文件（路径按 UTF-8 解码，不依赖 `core.quotePath`）（非 Git 夹具则递归现有文件），不跟随 reparse point 或嵌套仓库，跳过 `.git`、`node_modules` 和常见二进制扩展名。命中报告仓库相对路径与行号。
+- 正则使用 .NET 语法；无效正则会作为该需求的失败报出。除上述在役 `CORE-15` 的单文件检查外，扫描范围是本仓 `git ls-files -z` 跟踪且存在的文本文件（路径按 UTF-8 解码，不依赖 `core.quotePath`）（非 Git 夹具则递归现有文件），不跟随 reparse point 或嵌套仓库，跳过 `.git`、`node_modules` 和常见二进制扩展名。命中报告仓库相对路径与行号。
 
 ## 5. `retired` 怎么标
 

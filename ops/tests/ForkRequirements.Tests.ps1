@@ -544,7 +544,37 @@ $decoy = "It 'restores the old binary' {}"
         Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -Json) 'FIX-01' $file 'test node not found in source'
     }
 
-    It 'resolves only CORE-15 hub anchors using the operator-supplied hub, without scanning the hub for forbid' {
+    It 'scans the exact CORE-15 deploy script for its forbid and keeps other rules local' {
+        $fixture = $script:fixture
+        $hub = Join-Path $fixture.Root 'separate/hub'
+        $deploy = 'ops/deploy-local-cpa-core.ps1'
+        $test = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
+        $null = Write-ForkFixtureFile $hub $test @'
+# fork-requirement: CORE-15
+# ROLLBACK_REGRESSION
+It 'rolls back' { throw 'must not execute at L1' }
+'@
+        $null = Write-ForkFixtureFile $hub 'ops/unrelated.ps1' '# ROLLBACK_REGRESSION UPSTREAM_OLD_PANEL_TOKEN'
+        [IO.File]::WriteAllText($fixture.GoPath, '// ROLLBACK_REGRESSION')
+        $path = Write-ForkFixtureFile $hub $deploy '# UPSTREAM_OLD_PANEL_TOKEN'
+        Set-ForkRequirementField $fixture id 'CORE-15'
+        Set-ForkRequirementField $fixture files @("hub:$deploy", "hub:$test")
+        Set-ForkRequirementField $fixture tests @("hub:${test}::pester:rolls back")
+        Set-ForkRequirementField $fixture forbid @('ROLLBACK_REGRESSION')
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Render).ExitCode | Should Be 0
+
+        [IO.File]::WriteAllText($path, "# first line`n# ROLLBACK_REGRESSION")
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' "hub:${deploy}:2" 'forbid pattern matched'
+
+        [IO.File]::AppendAllText($fixture.GoPath, ' UPSTREAM_OLD_PANEL_TOKEN')
+        $result = Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json
+        $result.ExitCode | Should Be 1
+        $failures = ($result.Output | ConvertFrom-Json).repositories[0].failures
+        ($failures.id | Sort-Object) -join ', ' | Should Be 'CORE-15, FIX-02'
+        ($failures | Where-Object id -eq 'FIX-02').file | Should Be 'internal/sample/sample.go:1'
+    }
+
+    It 'resolves only CORE-15 hub anchors using the operator-supplied hub' {
         $fixture = $script:fixture
         $hub = Join-Path $fixture.Root 'separate/hub'
         $file = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
@@ -556,7 +586,7 @@ Describe 'Core deployment' {
 }
 '@
         $testFile = Write-ForkFixtureFile $hub $file $source
-        $protected = Write-ForkFixtureFile $hub $scriptFile '# UPSTREAM_LEGACY_BALANCE_TOKEN lives outside Core'
+        $protected = Write-ForkFixtureFile $hub $scriptFile '# fixture deployment script'
         Set-ForkRequirementField $fixture id 'CORE-15'
         Set-ForkRequirementField $fixture files @("hub:$scriptFile")
         Set-ForkRequirementField $fixture tests @("hub:${file}::pester:rolls back an unready binary")
@@ -570,13 +600,47 @@ Describe 'Core deployment' {
         Remove-Item -LiteralPath $protected
         Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' "hub:$scriptFile" 'file missing'
 
-        $outside = Write-ForkFixtureFile $hub 'ops/private.ps1' $source
-        Set-ForkRequirementField $fixture files @('hub:ops/private.ps1')
-        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' 'hub:ops/private.ps1' 'hub path not allowed'
-        Set-ForkRequirementField $fixture tests @("hub:${file}::pester:rolls back an unready binary") -Index 1
-        $denied = (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Render -Json).Output | ConvertFrom-Json
-        $foreign = $denied.repositories[0].failures | Where-Object { $_.id -eq 'FIX-02' }
-        $foreign.reason | Should Match '^hub path not allowed'
+        $null = Write-ForkFixtureFile $hub $scriptFile '# restored fixture'
+        $null = Write-ForkFixtureFile $hub 'ops/private.ps1' $source
+        foreach ($wrongPath in 'hub:ops/private.ps1', 'hub:ops/../ops/deploy-local-cpa-core.ps1', 'hub:ops\deploy-local-cpa-core.ps1') {
+            Set-ForkRequirementField $fixture files @("hub:$scriptFile", $wrongPath)
+            Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' $wrongPath 'hub path not allowed'
+        }
+        Set-ForkRequirementField $fixture files @("hub:$file")
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' "hub:$scriptFile" 'CORE-15 forbid requires the deployment script in files'
+        Set-ForkRequirementField $fixture files @("hub:$scriptFile")
+        Set-ForkRequirementField $fixture files @("hub:$scriptFile") -Index 1
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'FIX-02' "hub:$scriptFile" 'hub path not allowed'
+    }
+
+    It 'rejects a reparse point at the CORE-15 forbid source or its parent' {
+        $fixture = $script:fixture
+        $hub = Join-Path $fixture.Root 'hub'
+        $deploy = 'ops/deploy-local-cpa-core.ps1'
+        $test = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
+        $path = Write-ForkFixtureFile $hub $deploy '# fixture deployment script'
+        $null = Write-ForkFixtureFile $hub $test "# fork-requirement: CORE-15`nIt 'rolls back' {}"
+        Set-ForkRequirementField $fixture id 'CORE-15'
+        Set-ForkRequirementField $fixture files @("hub:$deploy")
+        Set-ForkRequirementField $fixture tests @("hub:${test}::pester:rolls back")
+        (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Render).ExitCode | Should Be 0
+
+        $outside = Join-Path $fixture.Root 'outside'
+        [void][IO.Directory]::CreateDirectory($outside)
+        Remove-Item -LiteralPath $path
+        New-ForkFixtureJunction $fixture $path $outside
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Json) 'CORE-15' "hub:$deploy" 'path must stay inside'
+        [IO.Directory]::Delete($path)
+        [void]$fixture.Junctions.Remove($path)
+
+        # Map the fixture test locally so only the Hub forbid source uses ops/.
+        Set-ForkRequirementField $fixture tests @('./internal/sample::TestSampleGuard')
+        [IO.File]::WriteAllText($fixture.GoTestPath, [IO.File]::ReadAllText($fixture.GoTestPath).Replace('FIX-01', 'CORE-15'))
+        $null = Write-ForkFixtureFile $outside 'deploy-local-cpa-core.ps1' '# fixture deployment script'
+        $ops = Join-Path $hub 'ops'
+        Move-Item -LiteralPath $ops -Destination (Join-Path $fixture.Root 'original-ops')
+        New-ForkFixtureJunction $fixture $ops $outside
+        Assert-ForkFailure (Invoke-ForkRequirementsChecker -RepoPath $fixture.Repo -HubPath $hub -Render -Json) 'CORE-15' "hub:$deploy" 'path must stay inside'
     }
 
     It 'requires a PowerShell comment instead of a here-string marker in the CORE-15 hub test' {
@@ -585,6 +649,8 @@ Describe 'Core deployment' {
         $file = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
         Set-ForkRequirementField $fixture id 'CORE-15'
         Set-ForkRequirementField $fixture tests @("hub:${file}::pester:rolls back")
+        Set-ForkRequirementField $fixture files @('hub:ops/deploy-local-cpa-core.ps1')
+        $null = Write-ForkFixtureFile $hub 'ops/deploy-local-cpa-core.ps1' '# fixture deployment script'
         $decoy = @"
 `$snippet = @'
 # fork-requirement: CORE-15

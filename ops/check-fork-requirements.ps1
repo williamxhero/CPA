@@ -13,7 +13,8 @@
       * every test node has a supported source declaration; no tests are collected or run
       * every mapped test file contains fork-requirement: <ID>
       * every path in files exists and stays within its repository (except CORE-15 hub: anchors)
-      * every active P0 has a forbid rule and no rule matches tracked/existing text files
+      * every active P0 has a forbid rule; CORE-15 rules check only its Hub deploy script,
+        all other rules check local tracked/existing text files
       * docs/fork/REQUIREMENTS.md matches the rendered view
       * retired requirements carry deletion evidence in notes
 
@@ -57,6 +58,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $HubPath) { $HubPath = Split-Path -Parent $PSScriptRoot }
 $script:RegistryRelativePath = 'docs/fork/requirements.json'
 $script:RenderRelativePath = 'docs/fork/REQUIREMENTS.md'
+$script:CoreDeployAnchor = 'hub:ops/deploy-local-cpa-core.ps1'
 $script:RequiredFields = @('id', 'title', 'priority', 'contract', 'surface', 'files', 'tests', 'forbid', 'guard', 'notes')
 $script:Utf8NoBom = [Text.UTF8Encoding]::new($false, $true)
 
@@ -141,7 +143,7 @@ function Resolve-RegistryAnchor {
         $testAnchor = 'ops/tests/DeployLocalCpaCore.Tests.ps1'
         $allowed = $Id -ceq 'CORE-15' -and (
             ($Kind -ceq 'pester' -and $relative -ceq $testAnchor) -or
-            ($Kind -ceq 'file' -and $relative -cin @('ops/deploy-local-cpa-core.ps1', $testAnchor)))
+            ($Kind -ceq 'file' -and ($Path -ceq $script:CoreDeployAnchor -or $relative -ceq $testAnchor)))
         if (-not $allowed) {
             Add-Failure $Failures $Id $Path 'hub path not allowed: only the CORE-15 deployment script and Pester file are allowlisted'
             return
@@ -252,6 +254,28 @@ function Get-CandidateFiles {
     return @($files | Sort-Object -Unique)
 }
 
+function Find-ForbidMatchesInText {
+    param($Rules, [string]$Text, [string]$File, $Failures, [string]$Repo)
+
+    foreach ($rule in $Rules) {
+        if ($rule.Reported) { continue }
+        try {
+            $match = $rule.Regex.Match($Text)
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            Add-Failure $Failures $rule.Id $script:RegistryRelativePath "forbid regex timed out: $($rule.Pattern)"
+            $rule.Reported = $true
+            continue
+        }
+        if (-not $match.Success) { continue }
+
+        $lineNumber = Get-LineNumber -Text $Text -Index $match.Index
+        $relative = if ($Repo) { Get-RepoRelativePath -Repo $Repo -Path $File } else { $File }
+        Add-Failure $Failures $rule.Id "${relative}:${lineNumber}" "forbid pattern matched: $($rule.Pattern)"
+        $rule.Reported = $true
+    }
+}
+
 function Find-ForbidMatches {
     param(
         [string]$Repo,
@@ -308,24 +332,7 @@ function Find-ForbidMatches {
         }
         if (-not $pending) { break }
 
-        foreach ($rule in $Rules) {
-            if ($rule.Reported) { continue }
-
-            try {
-                $match = $rule.Regex.Match($text)
-            }
-            catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
-                Add-Failure $Failures $rule.Id $script:RegistryRelativePath "forbid regex timed out: $($rule.Pattern)"
-                $rule.Reported = $true
-                continue
-            }
-            if (-not $match.Success) { continue }
-
-            $lineNumber = Get-LineNumber -Text $text -Index $match.Index
-            $relative = Get-RepoRelativePath -Repo $Repo -Path $full
-            Add-Failure $Failures $rule.Id "${relative}:${lineNumber}" "forbid pattern matched: $($rule.Pattern)"
-            $rule.Reported = $true
-        }
+        Find-ForbidMatchesInText $Rules $text $full $Failures -Repo $Repo
     }
 }
 
@@ -818,7 +825,12 @@ function Test-Repository {
             }
         }
 
+        $coreDeployForbid = -not $retired -and $id -ceq 'CORE-15'
+        $coreDeploySource = $null
         if (-not $retired -and $filesValid) {
+            if ($coreDeployForbid -and $files -cnotcontains $script:CoreDeployAnchor) {
+                Add-Failure $failures $id $script:CoreDeployAnchor 'CORE-15 forbid requires the deployment script in files'
+            }
             foreach ($file in $files) {
                 if ($file -isnot [string] -or [string]::IsNullOrWhiteSpace($file)) {
                     Add-Failure $failures $id $script:RegistryRelativePath 'protected file path must be a non-empty string'
@@ -831,10 +843,16 @@ function Test-Repository {
                 if ($full -and -not (Test-Path -LiteralPath $full -PathType Leaf)) {
                     Add-Failure $failures $id $relative 'file missing'
                 }
+                elseif ($coreDeployForbid -and $relative -ceq $script:CoreDeployAnchor) {
+                    $coreDeploySource = $full
+                }
             }
         }
 
         if ($properties -contains 'forbid') {
+            # The only non-local scope is fixed by the CORE-15 ID and exact deploy anchor.
+            $rules = $forbidRules
+            if ($coreDeployForbid) { $rules = [Collections.ArrayList]::new() }
             if ($requirement.forbid -is [System.Array]) {
                 $forbidPatterns = @($requirement.forbid)
                 if (-not $retired -and $priority -eq 'P0' -and $forbidPatterns.Count -eq 0) {
@@ -858,7 +876,7 @@ function Test-Repository {
                 try {
                     # Do not infer literals or options from a regex's source text.
                     $regex = [regex]::new($pattern, [Text.RegularExpressions.RegexOptions]::Multiline, [TimeSpan]::FromSeconds(2))
-                    $forbidRules.Add([pscustomobject]@{
+                    $rules.Add([pscustomobject]@{
                             Id       = $id
                             Pattern  = $pattern
                             Regex    = $regex
@@ -868,6 +886,14 @@ function Test-Repository {
                 catch {
                     Add-Failure $failures $id $script:RegistryRelativePath "invalid forbid regex: '$pattern' ($($_.Exception.Message))"
                 }
+            }
+            if ($coreDeploySource -and $rules.Count -gt 0) {
+                try { $text = [IO.File]::ReadAllText($coreDeploySource) }
+                catch {
+                    Add-Failure $failures $id $script:CoreDeployAnchor "forbid source could not be read: $($_.Exception.Message)"
+                    continue
+                }
+                Find-ForbidMatchesInText $rules $text $script:CoreDeployAnchor $failures
             }
         }
     }
