@@ -30,6 +30,8 @@ Without a pinned Core request the runner still selects the newest `CPA-Core-ex\l
 
 The panel file matters: `runtime\CPA-Manager-Plus\config.json` sets `panelPath` to `panel\management.html`, so the panel served by the live service comes from that file and not from the copy embedded in the binary. Deploy both or the UI silently keeps the old bundle. To deploy the same build at both Manager and Core panel entry points, pass `-PanelSource <management.html> -SyncCorePanel` to `deploy-local-cpa-stack.ps1`. It updates both panel files with rollback and compares both served HTTP bodies against the artifact hash. Receipts land in `ops\local-stack-redeploy\deploy-result.json` with backups under `ops\local-stack-redeploy\backup-<timestamp>\`.
 
+Plugin DLLs follow the same staging rule: a rebuilt `local-deploy-artifacts\opencode\cpa-credential-opencode.dll` or `local-deploy-artifacts\qwen\cpa-credential-qwen.dll` that differs from the live copy under `runtime\CPA-Core\plugins\windows\amd64\` switches the runner to full-stack mode, so the services restart and Core loads the new plugin. Build the Qwen DLL with `python scripts\build-artifacts.py --core-source D:\WILL\AGENT\CPA\CPA-Core-ex` in `CPA-Qwen`. Do not copy a staged artifact by hand: the stack script backs up each replaced file and restores it when a health check fails.
+
 Rebuild steps for a Manager change:
 
 ```powershell

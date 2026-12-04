@@ -5,6 +5,7 @@ param(
     [string]$KeeperBinary = '',
     [string]$PanelSource = '',
     [string]$OpenCodePlugin = '',
+    [string]$QwenPlugin = '',
     [string]$Root = 'D:\WILL\AGENT\CPA',
     [switch]$SyncCorePanel
 )
@@ -21,6 +22,7 @@ $livePanel = Join-Path $managerRoot 'panel\management.html'
 $liveCorePanel = Join-Path $coreRoot 'static\management.html'
 $liveKeeper = Join-Path $Root 'runtime\CPA-Usage-Keeper\cpa-usage-keeper.exe'
 $liveOpenCode = Join-Path $coreRoot 'plugins\windows\amd64\cpa-credential-opencode.dll'
+$liveQwen = Join-Path $coreRoot 'plugins\windows\amd64\cpa-credential-qwen.dll'
 $serviceRoot = Join-Path $Root 'ops\cpa-windows-services\runtime'
 $backupRoot = Join-Path $opsRoot ('backup-' + (Get-Date -Format 'yyyyMMddTHHmmss'))
 $logPath = Join-Path $opsRoot 'deploy.log'
@@ -118,6 +120,7 @@ function Restore-Binaries {
             @{ Live = $livePanel; Backup = (Join-Path $backupRoot 'management.html') },
             @{ Live = $liveKeeper; Backup = (Join-Path $backupRoot 'cpa-usage-keeper.exe') },
             @{ Live = $liveOpenCode; Backup = (Join-Path $backupRoot 'cpa-credential-opencode.dll') },
+            @{ Live = $liveQwen; Backup = (Join-Path $backupRoot 'cpa-credential-qwen.dll') },
             @{ Live = $liveCorePanel; Backup = (Join-Path $backupRoot 'core-management.html') }
         )) {
         if (Test-Path -LiteralPath $item.Backup) {
@@ -151,6 +154,9 @@ try {
     if ($OpenCodePlugin) {
         $sources[$liveOpenCode] = [IO.Path]::GetFullPath($OpenCodePlugin)
     }
+    if ($QwenPlugin) {
+        $sources[$liveQwen] = [IO.Path]::GetFullPath($QwenPlugin)
+    }
     $hashes = @{}
     foreach ($pair in $sources.GetEnumerator()) {
         if (-not (Test-Path -LiteralPath $pair.Value -PathType Leaf)) { throw "Source binary missing: $($pair.Value)" }
@@ -179,6 +185,11 @@ try {
         $pluginBackup = Join-Path $backupRoot 'cpa-credential-opencode.dll'
         Copy-Item -LiteralPath $liveOpenCode -Destination $pluginBackup -Force
         if ((Get-FileHash -LiteralPath $pluginBackup -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $liveOpenCode -Algorithm SHA256).Hash) { throw 'OpenCode backup hash mismatch' }
+    }
+    if ($QwenPlugin) {
+        $qwenBackup = Join-Path $backupRoot 'cpa-credential-qwen.dll'
+        Copy-Item -LiteralPath $liveQwen -Destination $qwenBackup -Force
+        if ((Get-FileHash -LiteralPath $qwenBackup -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $liveQwen -Algorithm SHA256).Hash) { throw 'Qwen backup hash mismatch' }
     }
     Write-Log "Backup created: $backupRoot"
     $serviceControlStarted = $true
@@ -250,6 +261,7 @@ try {
         Manager = [pscustomobject]@{ Source = $sources[$liveManager]; Live = $liveManager; Hash = $hashes[$liveManager] }
         Keeper = if ($KeeperBinary) { [pscustomobject]@{ Source = $sources[$liveKeeper]; Live = $liveKeeper; Hash = $hashes[$liveKeeper] } } else { $null }
         OpenCode = if ($OpenCodePlugin) { [pscustomobject]@{ Source = $sources[$liveOpenCode]; Live = $liveOpenCode; Hash = $hashes[$liveOpenCode] } } else { $null }
+        Qwen = if ($QwenPlugin) { [pscustomobject]@{ Source = $sources[$liveQwen]; Live = $liveQwen; Hash = $hashes[$liveQwen] } } else { $null }
         Panel = if ($PanelSource) { [pscustomobject]@{ Source = $panelFull; Live = $livePanel; Hash = $panelSourceHash } } else { $null }
         CorePanel = if ($SyncCorePanel) { [pscustomobject]@{ Source = $panelFull; Live = $liveCorePanel; Hash = $panelSourceHash } } else { $null }
         Backup = $backupRoot

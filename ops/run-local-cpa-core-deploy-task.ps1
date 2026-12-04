@@ -21,6 +21,8 @@ $keeperSource = Join-Path $rootPath 'local-deploy-artifacts\keeper\cpa-usage-kee
 $liveKeeper = Join-Path $rootPath 'runtime\CPA-Usage-Keeper\cpa-usage-keeper.exe'
 $openCodeSource = Join-Path $rootPath 'local-deploy-artifacts\opencode\cpa-credential-opencode.dll'
 $liveOpenCode = Join-Path $rootPath 'runtime\CPA-Core\plugins\windows\amd64\cpa-credential-opencode.dll'
+$qwenSource = Join-Path $rootPath 'local-deploy-artifacts\qwen\cpa-credential-qwen.dll'
+$liveQwen = Join-Path $rootPath 'runtime\CPA-Core\plugins\windows\amd64\cpa-credential-qwen.dll'
 $startedAt = [DateTime]::UtcNow
 
 function Write-TaskResult($Value) {
@@ -99,7 +101,10 @@ try {
     $openCodeStaged = (Test-Path -LiteralPath $openCodeSource -PathType Leaf) -and
         (Test-Path -LiteralPath $liveOpenCode -PathType Leaf) -and
         ((Get-FileHash -LiteralPath $openCodeSource -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $liveOpenCode -Algorithm SHA256).Hash)
-    if (-not $coreOnly -and ($managerStaged -or $keeperStaged -or $openCodeStaged)) {
+    $qwenStaged = (Test-Path -LiteralPath $qwenSource -PathType Leaf) -and
+        (Test-Path -LiteralPath $liveQwen -PathType Leaf) -and
+        ((Get-FileHash -LiteralPath $qwenSource -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $liveQwen -Algorithm SHA256).Hash)
+    if (-not $coreOnly -and ($managerStaged -or $keeperStaged -or $openCodeStaged -or $qwenStaged)) {
         if (-not (Test-Path -LiteralPath $stackDeployScript -PathType Leaf)) { throw 'stack_deploy_script_missing' }
         $managerFull = [IO.Path]::GetFullPath($managerSource)
         $panelArgument = @{}
@@ -113,7 +118,9 @@ try {
         }
         $pluginArgument = @{}
         if ($openCodeStaged) { $pluginArgument = @{ OpenCodePlugin = [IO.Path]::GetFullPath($openCodeSource) } }
-        & $stackDeployScript -CoreBinary $sourceFull -ManagerBinary $managerFull -Root $rootPath @panelArgument @keeperArgument @pluginArgument
+        $qwenArgument = @{}
+        if ($qwenStaged) { $qwenArgument = @{ QwenPlugin = [IO.Path]::GetFullPath($qwenSource) } }
+        & $stackDeployScript -CoreBinary $sourceFull -ManagerBinary $managerFull -Root $rootPath @panelArgument @keeperArgument @pluginArgument @qwenArgument
         $stackExit = $LASTEXITCODE
         if ($stackExit -and $stackExit -ne 0) {
             throw "stack_deploy_exit_$stackExit"
@@ -124,6 +131,7 @@ try {
                 source = $sourceFull
                 managerSource = $managerFull
                 openCodeSource = if ($openCodeStaged) { [IO.Path]::GetFullPath($openCodeSource) } else { $null }
+                qwenSource = if ($qwenStaged) { [IO.Path]::GetFullPath($qwenSource) } else { $null }
                 keeperSource = if ($keeperStaged) { [IO.Path]::GetFullPath($keeperSource) } else { $null }
                 startedAt = $startedAt.ToString('o')
                 finishedAt = [DateTime]::UtcNow.ToString('o')
