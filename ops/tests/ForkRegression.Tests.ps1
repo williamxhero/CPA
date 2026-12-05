@@ -8,6 +8,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'ops\run-fork-regression.p
     $repoRoot = Split-Path -Parent $PSScriptRoot
 }
 $script:runner = Join-Path $repoRoot 'ops\run-fork-regression.ps1'
+$script:l2Lib = Join-Path $repoRoot 'ops\lib\ForkRegressionL2.ps1'
 
 Describe 'run-fork-regression.ps1' {
     It 'SelfTest passes' {
@@ -18,24 +19,27 @@ Describe 'run-fork-regression.ps1' {
         }
     }
 
-    It 'refuses unfinished L2 with non-zero exit' {
-        $outDir = Join-Path ([IO.Path]::GetTempPath()) ('cpa-l2-' + [guid]::NewGuid().ToString('N'))
-        try {
-            & powershell.exe -NoProfile -File $script:runner -Stage l2 -Repos CPA-Core-ex -HubPath $repoRoot -OutDir $outDir 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                throw 'L2 stage exited 0 before adapters were wired'
-            }
-            $summaryPath = Join-Path $outDir 'summary.json'
-            if (-not (Test-Path -LiteralPath $summaryPath)) {
-                throw "missing summary: $summaryPath"
-            }
-            $summary = Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json
-            if ($summary.ok) {
-                throw 'summary.ok should be false for unfinished L2'
+    It 'declares Core and Manager L2 jobs' {
+        . $script:l2Lib
+        $coreJobs = @(Get-L2JobsForRepository -RepoPath (Join-Path $repoRoot 'CPA-Core-ex') -HubPath $repoRoot)
+        $managerJobs = @(Get-L2JobsForRepository -RepoPath (Join-Path $repoRoot 'CPA-Manager-Plus-ex') -HubPath $repoRoot)
+        if (@($coreJobs | Where-Object { $_.id -eq 'core-go' }).Count -ne 1) {
+            throw 'missing core-go L2 job'
+        }
+        $requiredManager = @('manager-go', 'manager-web-test', 'manager-qwen-packaged', 'manager-windows-rollback', 'manager-providers-go')
+        foreach ($id in $requiredManager) {
+            if (@($managerJobs | Where-Object { $_.id -eq $id }).Count -ne 1) {
+                throw "missing Manager L2 job: $id"
             }
         }
-        finally {
-            Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'records Playwright as SKIP not PASS' {
+        . $script:l2Lib
+        $jobs = @(Get-L2JobsForRepository -RepoPath (Join-Path $repoRoot 'CPA-Usage-Keeper-ex') -HubPath $repoRoot)
+        $e2e = @($jobs | Where-Object { $_.id -eq 'keeper-playwright' })
+        if ($e2e.Count -ne 1 -or -not $e2e[0].skipReason) {
+            throw 'keeper-playwright must be declared with skipReason'
         }
     }
 }

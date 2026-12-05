@@ -22,6 +22,7 @@
 !/ops/catalog-identity-guard.ps1
 !/ops/check-fork-requirements.ps1
 !/ops/run-fork-regression.ps1
+!/ops/regression-baseline.json
 !/ops/read-fork-web-test.cjs
 !/ops/read-fork-unittest.py
 !/ops/repair-catalog-identity-window.ps1
@@ -30,6 +31,7 @@
 !/ops/lib/CatalogIdentity.ps1
 !/ops/lib/CatalogGuardHook.ps1
 !/ops/lib/CpaStackControl.ps1
+!/ops/lib/ForkRegressionL2.ps1
 !/ops/tests/
 /ops/tests/*
 !/ops/tests/CatalogIdentity.Tests.ps1

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Run the CPA fork regression gate across child repositories.
 
@@ -6,12 +6,14 @@
     Executes the merge-after gate in stages:
 
       l1    static requirement traceability (ops/check-fork-requirements.ps1)
-      l2    full per-repo test suites (not yet wired in this slice)
+      l2    full per-repo test suites (Go/web/lint/typecheck/build + special nodes)
       blast protected-file intersection against an upstream...HEAD diff
-      all   l1 then blast (l2 stays explicit until wired)
+      all   l1, blast, then l2
 
     Writes runtime/regression/<UTC>/summary.{json,md}. Failures exit non-zero.
-    -SelfTest covers L1 red/green routing and blast mapping with fixtures.
+    Known local-only failures may be listed in ops/regression-baseline.json with
+    issue + reason. SKIP jobs are recorded explicitly and never counted as PASS.
+    -SelfTest covers blast mapping and L2 fail→requirement-ID mapping with fixtures.
 
 .PARAMETER Stage
     l1 | l2 | blast | all
@@ -47,7 +49,8 @@ param(
     [string]$HubPath = '',
     [string]$OutDir = '',
     [switch]$SelfTest,
-    [switch]$Json
+    [switch]$Json,
+    [string]$CoreSource = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,19 +64,25 @@ $script:Checker = Join-Path $PSScriptRoot 'check-fork-requirements.ps1'
 if (-not (Test-Path -LiteralPath $script:Checker -PathType Leaf)) {
     throw "missing L1 checker: $script:Checker"
 }
+$script:L2Lib = Join-Path $PSScriptRoot 'lib\ForkRegressionL2.ps1'
+if (-not (Test-Path -LiteralPath $script:L2Lib -PathType Leaf)) {
+    throw "missing L2 adapter library: $script:L2Lib"
+}
+. $script:L2Lib
 
 function New-UtcStamp {
     return (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 }
 
 function Resolve-RepoPaths {
-    param([string[]]$Entries, [string]$Hub)
+    param([string[]]$Entries, [string]$Hub, [switch]$IncludeHub)
     $resolved = New-Object System.Collections.ArrayList
     foreach ($entry in $Entries) {
         if ([string]::IsNullOrWhiteSpace($entry)) { continue }
         if ($entry -eq 'all') {
             $dirs = @(Get-ChildItem -LiteralPath $Hub -Directory -Filter 'CPA-*' -Force -ErrorAction SilentlyContinue | Sort-Object Name)
             foreach ($d in $dirs) { [void]$resolved.Add($d.FullName) }
+            if ($IncludeHub) { [void]$resolved.Add($Hub) }
             continue
         }
         if ($entry -match '[\\/]' -or [IO.Path]::IsPathRooted($entry)) {
@@ -232,7 +241,22 @@ function Write-Summary {
             }
         }
         if ($stage.stage -eq 'l2') {
-            [void]$lines.Add(('- note: {0}' -f $stage.reason))
+            [void]$lines.Add(('- jobs: {0}' -f @($stage.jobs).Count))
+            [void]$lines.Add(('- failed: {0}' -f @($stage.failed).Count))
+            [void]$lines.Add(('- skipped: {0}' -f @($stage.skipped).Count))
+            foreach ($job in @($stage.jobs)) {
+                $mark = if ($job.skipped) { 'SKIP' } elseif ($job.ok) { 'PASS' } elseif (-not $job.gateFailure) { 'BASELINE' } else { 'FAIL' }
+                [void]$lines.Add(('  - [{0}] {1} {2} ({3}s)' -f $mark, $job.repository, $job.name, $job.seconds))
+                foreach ($hit in @($job.mapped)) {
+                    [void]$lines.Add(('    - requirement {0} ← {1}' -f $hit.id, $hit.test))
+                }
+                foreach ($miss in @($job.unmapped)) {
+                    [void]$lines.Add(('    - unmapped failure: {0}' -f $miss.test))
+                }
+                if ($job.skipReason) {
+                    [void]$lines.Add(('    - skip: {0}' -f $job.skipReason))
+                }
+            }
         }
         [void]$lines.Add('')
     }
@@ -245,8 +269,6 @@ function Invoke-SelfTest {
     $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('cpa-fork-regression-selftest-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
     try {
-        # L1 correctness stays in check-fork-requirements.ps1 -SelfTest.
-        # This runner SelfTest checks blast mapping and that L2 stays unfinished.
         $fixtureRepo = Join-Path $tempRoot 'CPA-Fixture-ex'
         $src = Join-Path $fixtureRepo 'src'
         New-Item -ItemType Directory -Force -Path (Join-Path $fixtureRepo 'docs\fork') | Out-Null
@@ -289,15 +311,41 @@ function Invoke-SelfTest {
             [void]$failures.Add('blast did not map the changed protected file to FIX-01')
         }
 
-        $checkerSelf = & powershell.exe -NoProfile -File $script:Checker -SelfTest
+        & powershell.exe -NoProfile -File $script:Checker -SelfTest | Out-Null
         if ($LASTEXITCODE -ne 0) {
             [void]$failures.Add('L1 checker SelfTest failed')
         }
 
-        # l2 must remain explicitly unfinished in this slice
-        $l2Probe = & powershell.exe -NoProfile -File $PSCommandPath -Stage l2 -Repos CPA-Core-ex -HubPath $HubPath -OutDir (Join-Path $tempRoot 'out') 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            [void]$failures.Add('l2 stage unexpectedly exited 0 before wiring')
+        # L2 red → requirement ID mapping via a fake failing command.
+        $fakeFail = Join-Path $tempRoot 'fake-fail.ps1'
+        Set-Content -LiteralPath $fakeFail -Value @'
+Write-Output "--- FAIL: TestKeep (0.00s)"
+Write-Output "FAIL"
+exit 1
+'@ -Encoding Ascii
+        $redJob = New-L2Job -Id 'fixture-red' -Repository 'CPA-Fixture-ex' -Name 'fake fail' -WorkingDirectory $fixtureRepo -File 'powershell.exe' -ArgumentList @('-NoProfile', '-File', $fakeFail)
+        $redOut = Join-Path $tempRoot 'l2-red'
+        $redResult = Invoke-L2Job -Job $redJob -LogDirectory $redOut
+        $map = Map-FailuresToRequirements -RepoPath $fixtureRepo -FailedTests $redResult.failedTests -JobName $redResult.name
+        if ($redResult.ok -or @($map.mapped | Where-Object { $_.id -eq 'FIX-01' }).Count -lt 1) {
+            [void]$failures.Add('L2 red fixture did not map TestKeep to FIX-01')
+        }
+
+        $fakePass = Join-Path $tempRoot 'fake-pass.ps1'
+        Set-Content -LiteralPath $fakePass -Value 'Write-Output "ok"; exit 0' -Encoding Ascii
+        $greenJob = New-L2Job -Id 'fixture-green' -Repository 'CPA-Fixture-ex' -Name 'fake pass' -WorkingDirectory $fixtureRepo -File 'powershell.exe' -ArgumentList @('-NoProfile', '-File', $fakePass)
+        $greenResult = Invoke-L2Job -Job $greenJob -LogDirectory (Join-Path $tempRoot 'l2-green')
+        if (-not $greenResult.ok) {
+            [void]$failures.Add('L2 green fixture failed unexpectedly')
+        }
+
+        $baseline = [pscustomobject]@{
+            failures = @(
+                [pscustomobject]@{ repository = 'CPA-Fixture-ex'; job = 'fixture-red'; failure = 'TestKeep'; issue = 'https://github.com/williamxhero/CPA/issues/125'; reason = 'selftest baseline' }
+            )
+        }
+        if (-not (Test-BaselineAllows -Baseline $baseline -Repository 'CPA-Fixture-ex' -JobId 'fixture-red' -FailureKey 'TestKeep')) {
+            [void]$failures.Add('baseline allowlist did not match the fixture failure')
         }
     }
     finally {
@@ -317,7 +365,8 @@ if ($SelfTest) {
     exit (Invoke-SelfTest)
 }
 
-$repoPaths = Resolve-RepoPaths -Entries $Repos -Hub $HubPath
+$includeHub = ($Stage -eq 'l2' -or $Stage -eq 'all')
+$repoPaths = Resolve-RepoPaths -Entries $Repos -Hub $HubPath -IncludeHub:$includeHub
 if ($repoPaths.Count -eq 0) {
     Write-Output 'usage: run-fork-regression.ps1 -Stage l1|l2|blast|all -Repos all|<csv> [-UpstreamRef <ref>]'
     Write-Output '       run-fork-regression.ps1 -SelfTest'
@@ -352,13 +401,8 @@ foreach ($name in $requested) {
             [void]$stages.Add($result)
         }
         'l2' {
-            $result = [pscustomobject]@{
-                stage    = 'l2'
-                exitCode = 2
-                ok       = $false
-                reason   = 'L2 full-suite runner is not wired in this slice; use -Stage l1|blast until child suite adapters land (#125)'
-            }
-            $ok = $false
+            $result = Invoke-L2Stage -RepoPaths $repoPaths -HubPath $HubPath -OutDir $OutDir -CoreSource $CoreSource
+            if (-not $result.ok) { $ok = $false }
             [void]$stages.Add($result)
         }
     }
