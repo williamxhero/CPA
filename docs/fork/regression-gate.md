@@ -7,9 +7,9 @@
 | blast | `ops/run-fork-regression.ps1 -Stage blast -Repos all` | 合并前：`upstream...HEAD` 与注册表保护文件求交，点名受影响需求 |
 | l1 | `ops/run-fork-regression.ps1 -Stage l1 -Repos all` | 静态溯源：注册表、测试标记、forbid、渲染视图 |
 | l2 | `ops/run-fork-regression.ps1 -Stage l2 -Repos all` | 各库全量测试；失败映射回需求 ID；输出 `runtime/regression/<UTC>/summary.*` |
-| l3 | `ops/verify-fork-guards.ps1 -RepoPath <repo> -Priority P0` | 回退证明：revert 引入提交后映射测试必须变红 |
+| l3 | `ops/verify-fork-guards.ps1 -RepoPath <repo> -Priority P0` | 回退证明：优先 `git revert` 引入提交；不可分离时用 `upstream-washout` / `targeted-mutation` 替代证明，映射测试必须 assertion RED（基础设施失败不算） |
 
-也可：`ops/run-fork-regression.ps1 -Stage all`（顺序 l1 → blast → l2）。L3 独立执行，避免与全量抢工作树。
+也可：`ops/run-fork-regression.ps1 -Stage all`（顺序 l1 → blast → l2）。L3 独立执行，避免与全量抢工作树。辅助探测：`ops/probe-fork-guard-commits.ps1`。
 
 ## 合并后固定步骤
 
@@ -31,4 +31,4 @@
 
 每子库 `docs/fork/requirements.json` 为权威；`REQUIREMENTS.md` 由 `ops/check-fork-requirements.ps1 -Render` 生成。字段约定见 [requirements-schema.md](./requirements-schema.md)。
 
-`guard.verified` 只由 L3 成功证明写入（`verify-fork-guards.ps1 -WriteGuard`），L1 不把空 `guard` 当成已证明。
+`guard.verified` 只由 L3 成功证明写入（`verify-fork-guards.ps1 -WriteGuard`），L1 不把空 `guard` 当成已证明。写入时附带 `proof_method`（`revert` / `upstream-washout` / `targeted-mutation`）、`command`、`result`；替代证明另写 `reason` 与 `upstream_ref`。历史不可干净 revert 时不得伪造 revert 证据。

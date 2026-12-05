@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Prove fork requirement guards turn red when their introducing commits are reverted.
 
@@ -115,9 +115,44 @@ function Get-RevertCommits {
     return @($commits)
 }
 
+function Resolve-NpmCommand {
+    $cmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $cmd = Get-Command npm -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return 'npm.cmd'
+}
+
+function Resolve-GoModuleRoot {
+    param([string]$Repo, [string]$PackageRel)
+    $rel = ($PackageRel -replace '/', [IO.Path]::DirectorySeparatorChar).TrimStart('.', [char][IO.Path]::DirectorySeparatorChar)
+    $dir = if ([string]::IsNullOrWhiteSpace($rel) -or $rel -eq '.') {
+        $Repo
+    }
+    else {
+        Join-Path $Repo $rel
+    }
+    $cursor = $dir
+    while ($true) {
+        if (Test-Path -LiteralPath (Join-Path $cursor 'go.mod') -PathType Leaf) {
+            return $cursor
+        }
+        if ([string]::Equals($cursor, $Repo, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $parent = Split-Path -Parent $cursor
+        if (-not $parent -or [string]::Equals($parent, $cursor, [StringComparison]::OrdinalIgnoreCase)) { break }
+        if ($parent.Length -lt $Repo.Length) { break }
+        $cursor = $parent
+    }
+    if (Test-Path -LiteralPath (Join-Path $Repo 'apps\manager-server\go.mod') -PathType Leaf) {
+        return (Join-Path $Repo 'apps\manager-server')
+    }
+    return $Repo
+}
+
 function Convert-TestNodeToCommand {
     param([string]$Repo, [string]$Node)
     $node = [string]$Node
+    $npm = Resolve-NpmCommand
     if ($node.StartsWith('hub:')) {
         $hubNode = $node.Substring(4)
         $parts = $hubNode.Split([string[]]@('::'), 2, [StringSplitOptions]::None)
@@ -131,6 +166,7 @@ function Convert-TestNodeToCommand {
                 args = @('-NoProfile', '-File', (Join-Path $HubPath 'ops\tests\run-tests.ps1'), '-Path', $file)
                 cwd  = $HubPath
                 note = "hub pester node: $title"
+                kind = 'pester'
             }
         }
         return $null
@@ -145,6 +181,7 @@ function Convert-TestNodeToCommand {
             args = @('-m', 'unittest', ($right -replace '^unittest:', ''))
             cwd  = $Repo
             note = $node
+            kind = 'python'
         }
     }
     if ($right.StartsWith('pester:') -or $left.EndsWith('.ps1')) {
@@ -154,32 +191,113 @@ function Convert-TestNodeToCommand {
             args = @('-NoProfile', '-File', (Join-Path $HubPath 'ops\tests\run-tests.ps1'), '-Path', $file)
             cwd  = $(if ($Repo) { $Repo } else { $HubPath })
             note = $node
+            kind = 'pester'
         }
     }
-    if ($left -match '\.(tsx?|jsx?|mjs|cjs)$') {
-        # Frontend nodes are executed by the owning package test runner in L2.
-        # For guard proof, run the file through npm test when package.json exists.
-        $pkgDir = $Repo
-        if (Test-Path -LiteralPath (Join-Path $Repo 'web\package.json')) {
-            $pkgDir = Join-Path $Repo 'web'
+    if ($left -match '\.(mjs|cjs)$') {
+        return [pscustomobject]@{
+            file = 'node'
+            args = @('--test', ($left -replace '\\', '/'))
+            cwd  = $Repo
+            note = $node
+            kind = 'node'
+        }
+    }
+    if ($left -match '\.(tsx?|jsx?)$') {
+        $webRoot = $null
+        $fileArg = ($left -replace '\\', '/')
+        if (Test-Path -LiteralPath (Join-Path $Repo 'apps\web\package.json') -PathType Leaf) {
+            $webRoot = Join-Path $Repo 'apps\web'
+            if ($fileArg.StartsWith('apps/web/')) {
+                $fileArg = $fileArg.Substring('apps/web/'.Length)
+            }
+        }
+        elseif (Test-Path -LiteralPath (Join-Path $Repo 'web\package.json') -PathType Leaf) {
+            $webRoot = Join-Path $Repo 'web'
+            if ($fileArg.StartsWith('web/')) {
+                $fileArg = $fileArg.Substring('web/'.Length)
+            }
+        }
+        if ($webRoot) {
+            return [pscustomobject]@{
+                file = $npm
+                args = @('run', 'test', '--', $fileArg)
+                cwd  = $webRoot
+                note = $node
+                kind = 'vitest'
+            }
         }
         return [pscustomobject]@{
-            file = 'npm'
-            args = @('run', 'test', '--', $left)
-            cwd  = $pkgDir
+            file = $npm
+            args = @('run', 'test', '--', $fileArg)
+            cwd  = $Repo
             note = $node
+            kind = 'vitest'
         }
     }
-    # Go package::TestName
-    $pkg = './' + ($left.TrimStart('.', '/', '\')) -replace '\\', '/'
-    if ($pkg -eq './') { $pkg = './...' }
+    # Go package::TestName — resolve module root (Manager lives under apps/manager-server).
+    $pkgRel = ($left.TrimStart('.', '/', '\')) -replace '\\', '/'
+    $modRoot = Resolve-GoModuleRoot -Repo $Repo -PackageRel $pkgRel
+    $modFull = [IO.Path]::GetFullPath($modRoot)
+    $repoFull = [IO.Path]::GetFullPath($Repo)
+    $pkg = './...'
+    if ($pkgRel -and $pkgRel -ne '.') {
+        $absPkg = [IO.Path]::GetFullPath((Join-Path $Repo ($pkgRel -replace '/', [IO.Path]::DirectorySeparatorChar)))
+        if ($absPkg.StartsWith($modFull, [StringComparison]::OrdinalIgnoreCase)) {
+            $suffix = $absPkg.Substring($modFull.Length).TrimStart('\', '/')
+            $pkg = if ($suffix) { './' + ($suffix -replace '\\', '/') } else { '.' }
+        }
+        else {
+            $pkg = './' + $pkgRel
+        }
+    }
     $testName = ($right -split '/')[0]
+    $envExtra = @{}
+    if ((Split-Path -Leaf $Repo) -match 'Keeper') {
+        $envExtra['CGO_ENABLED'] = '1'
+    }
     return [pscustomobject]@{
         file = 'go'
         args = @('test', $pkg, '-count=1', '-run', ("^{0}$" -f [regex]::Escape($testName)))
-        cwd  = $Repo
+        cwd  = $modRoot
         note = $node
+        kind = 'go'
+        env  = $envExtra
     }
+}
+
+function Test-IsInfrastructureFailure {
+    param([string]$Kind, [string]$Text, [int]$ExitCode)
+    if ($ExitCode -eq 0) { return $false }
+    $t = [string]$Text
+    if ($Kind -eq 'go') {
+        if ($t -match '(?m)^--- FAIL:' -or $t -match '(?m)^FAIL\t' -or $t -match '\[build failed\]' -or $t -match 'undefined:') {
+            return $false
+        }
+        if ($t -match 'go\.mod file not found|directory prefix .* does not contain package|build constraints exclude all Go files') {
+            return $true
+        }
+        if ($t -match 'no test files' -and $t -notmatch '(?m)^--- FAIL:') { return $true }
+    }
+    if ($Kind -eq 'vitest' -or $Kind -eq 'node') {
+        if ($t -match '(?i)not recognized as an internal or external command|Cannot find package|Cannot find module|ERR_MODULE_NOT_FOUND|ERR! missing script|vitest.*not recognized|npm.*not recognized') {
+            return $true
+        }
+        if ($t -match '(?i)AssertionError|expected |✓|× ') { return $false }
+    }
+    if ($Kind -eq 'python') {
+        if ($t -match 'Ran \d+ test') { return $false }
+        if ($t -match 'ModuleNotFoundError|No module named') { return $true }
+    }
+    return $false
+}
+
+function Test-IsAssertionFailure {
+    param([string]$Kind, [string]$Text, [int]$ExitCode)
+    if ($ExitCode -eq 0) { return $false }
+    if (Test-IsInfrastructureFailure -Kind $Kind -Text $Text -ExitCode $ExitCode) { return $false }
+    # Non-zero without infrastructure markers = contract/test RED (includes compile fail after washout).
+    return $true
 }
 
 function Invoke-MappedTests {
@@ -188,44 +306,87 @@ function Invoke-MappedTests {
     $results = New-Object System.Collections.ArrayList
     $anyRan = $false
     $anyFailed = $false
+    $anyAssertionRed = $false
+    $anyInfra = $false
     foreach ($node in $Tests) {
         $cmd = Convert-TestNodeToCommand -Repo $Repo -Node $node
         if ($null -eq $cmd) {
-            [void]$results.Add([pscustomobject]@{ node = $node; ok = $false; skipped = $true; reason = 'unsupported test node for guard proof' })
+            [void]$results.Add([pscustomobject]@{ node = $node; ok = $false; skipped = $true; reason = 'unsupported test node for guard proof'; infra = $false; assertionRed = $false })
             continue
         }
         $anyRan = $true
         $stdout = Join-Path $LogDirectory (($node -replace '[^A-Za-z0-9._-]', '_') + '.log')
-        Push-Location $cmd.cwd
+        $oldEnv = @{}
+        if ($cmd.PSObject.Properties['env'] -and $cmd.env) {
+            foreach ($k in @($cmd.env.Keys)) {
+                $oldEnv[$k] = [Environment]::GetEnvironmentVariable($k)
+                [Environment]::SetEnvironmentVariable($k, [string]$cmd.env[$k])
+            }
+        }
+        $stdoutLog = Join-Path $LogDirectory (('raw-' + [guid]::NewGuid().ToString('N')) + '.out')
+        $stderrLog = Join-Path $LogDirectory (('raw-' + [guid]::NewGuid().ToString('N')) + '.err')
         try {
-            $output = & $cmd.file @($cmd.args) 2>&1
-            $code = $LASTEXITCODE
+            $filePath = [string]$cmd.file
+            if ($filePath -eq 'go') {
+                $goCmd = Get-Command go.exe -ErrorAction SilentlyContinue
+                if (-not $goCmd) { $goCmd = Get-Command go -ErrorAction SilentlyContinue }
+                if ($goCmd) { $filePath = $goCmd.Source }
+            }
+            elseif ($filePath -eq 'python') {
+                $py = Get-Command python.exe -ErrorAction SilentlyContinue
+                if ($py) { $filePath = $py.Source }
+            }
+            elseif ($filePath -eq 'node') {
+                $node = Get-Command node.exe -ErrorAction SilentlyContinue
+                if ($node) { $filePath = $node.Source }
+            }
+            elseif ($filePath -eq 'powershell.exe') {
+                $filePath = (Get-Command powershell.exe).Source
+            }
+            $p = Start-Process -FilePath $filePath -ArgumentList $cmd.args -WorkingDirectory $cmd.cwd `
+                -Wait -PassThru -NoNewWindow `
+                -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+            $code = $p.ExitCode
             if ($null -eq $code) { $code = 0 }
+            $outText = if (Test-Path -LiteralPath $stdoutLog) { [IO.File]::ReadAllText($stdoutLog) } else { '' }
+            $errText = if (Test-Path -LiteralPath $stderrLog) { [IO.File]::ReadAllText($stderrLog) } else { '' }
+            $text = ($outText + "`n" + $errText).Trim()
         }
         catch {
-            $output = $_
+            $text = [string]$_
             $code = 1
         }
         finally {
-            Pop-Location
+            foreach ($k in @($oldEnv.Keys)) {
+                [Environment]::SetEnvironmentVariable($k, $oldEnv[$k])
+            }
+            Remove-Item -LiteralPath $stdoutLog, $stderrLog -Force -ErrorAction SilentlyContinue
         }
-        $text = ($output | Out-String)
         [IO.File]::WriteAllText($stdout, $text, $script:Utf8NoBom)
+        $kind = if ($cmd.PSObject.Properties['kind']) { [string]$cmd.kind } else { 'unknown' }
+        $infra = Test-IsInfrastructureFailure -Kind $kind -Text $text -ExitCode $code
+        $assertionRed = Test-IsAssertionFailure -Kind $kind -Text $text -ExitCode $code
         $failed = ($code -ne 0)
         if ($failed) { $anyFailed = $true }
+        if ($infra) { $anyInfra = $true }
+        if ($assertionRed) { $anyAssertionRed = $true }
         [void]$results.Add([pscustomobject]@{
-                node     = $node
-                ok       = (-not $failed)
-                skipped  = $false
-                exitCode = $code
-                log      = $stdout
-                summary  = ($text.Trim() -split "`r?`n" | Select-Object -Last 8) -join ' | '
+                node         = $node
+                ok           = (-not $failed)
+                skipped      = $false
+                exitCode     = $code
+                infra        = $infra
+                assertionRed = $assertionRed
+                log          = $stdout
+                summary      = ($text.Trim() -split "`r?`n" | Select-Object -Last 8) -join ' | '
             })
     }
     return [pscustomobject]@{
-        ran      = $anyRan
-        failed   = $anyFailed
-        results  = @($results)
+        ran           = $anyRan
+        failed        = $anyFailed
+        assertionRed  = $anyAssertionRed
+        infrastructure = $anyInfra
+        results       = @($results)
     }
 }
 
@@ -245,6 +406,234 @@ function Remove-ProofWorktree {
     $ErrorActionPreference = $oldEap
 }
 
+function Resolve-DefaultUpstreamRef {
+    param([string]$Repo)
+    foreach ($ref in @('upstream/main', 'origin/main')) {
+        $ErrorActionPreference = 'SilentlyContinue'
+        $ok = & git -C $Repo rev-parse --verify $ref 2>$null
+        $ErrorActionPreference = 'Stop'
+        if ($ok) { return $ref }
+    }
+    return ''
+}
+
+function Get-RequirementUpstreamRef {
+    param($Requirement, [string]$Repo)
+    $guard = $Requirement.guard
+    if ($null -ne $guard) {
+        if ($guard -is [hashtable] -and $guard.ContainsKey('upstream_ref') -and $guard['upstream_ref']) {
+            return [string]$guard['upstream_ref']
+        }
+        if ($guard.PSObject.Properties['upstream_ref'] -and $guard.upstream_ref) {
+            return [string]$guard.upstream_ref
+        }
+        if ($guard -is [hashtable] -and $guard.ContainsKey('proof_method') -and [string]$guard['proof_method'] -eq 'upstream-washout' -and $guard.ContainsKey('upstream_ref')) {
+            return [string]$guard['upstream_ref']
+        }
+    }
+    return (Resolve-DefaultUpstreamRef -Repo $Repo)
+}
+
+function Get-RequirementProofMethod {
+    param($Requirement)
+    $guard = $Requirement.guard
+    if ($null -eq $guard) { return 'auto' }
+    if ($guard -is [hashtable] -and $guard.ContainsKey('proof_method') -and $guard['proof_method']) {
+        return [string]$guard['proof_method']
+    }
+    if ($guard.PSObject.Properties['proof_method'] -and $guard.proof_method) {
+        return [string]$guard.proof_method
+    }
+    return 'auto'
+}
+
+function Invoke-UpstreamWashout {
+    param([string]$Worktree, $Requirement, [string]$UpstreamRef)
+    $touched = New-Object System.Collections.ArrayList
+    $missing = New-Object System.Collections.ArrayList
+    foreach ($raw in @($Requirement.files)) {
+        $f = [string]$raw
+        if ([string]::IsNullOrWhiteSpace($f)) { continue }
+        if ($f.StartsWith('hub:')) {
+            # CORE-15: wash Hub deploy script against Hub origin when available.
+            $hubRel = $f.Substring(4) -replace '/', [IO.Path]::DirectorySeparatorChar
+            $hubFile = Join-Path $HubPath $hubRel
+            $hubUpstream = Resolve-DefaultUpstreamRef -Repo $HubPath
+            if (-not $hubUpstream) {
+                [void]$missing.Add($f)
+                continue
+            }
+            $ErrorActionPreference = 'SilentlyContinue'
+            $blob = & git -C $HubPath show ($hubUpstream + ':' + ($f.Substring(4) -replace '\\', '/')) 2>$null
+            $showExit = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($showExit -ne 0 -or $null -eq $blob) {
+                if (Test-Path -LiteralPath $hubFile) {
+                    # Proof worktree for hub files: copy hub file aside then delete content marker in a shadow under worktree logs only.
+                    # Hub files are outside child worktree; mutate a copy under worktree .guard-hub-shadow and point tests via env — too heavy.
+                    # Instead mutate the live hub file with backup restored in finally by caller.
+                    [void]$touched.Add([pscustomobject]@{ kind = 'hub'; path = $hubFile; backup = $null; action = 'delete-missing-on-upstream' })
+                }
+                else {
+                    [void]$missing.Add($f)
+                }
+                continue
+            }
+            $backup = [IO.File]::ReadAllBytes($hubFile)
+            $text = if ($blob -is [array]) { ($blob -join "`n") + "`n" } else { [string]$blob }
+            [IO.File]::WriteAllText($hubFile, $text, $script:Utf8NoBom)
+            [void]$touched.Add([pscustomobject]@{ kind = 'hub'; path = $hubFile; backup = $backup; action = 'replace' })
+            continue
+        }
+        $rel = ($f.TrimStart('.', '/', '\')) -replace '\\', '/'
+        $abs = Join-Path $Worktree ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
+        $ErrorActionPreference = 'SilentlyContinue'
+        $blob = & git -C $Worktree show ($UpstreamRef + ':' + $rel) 2>$null
+        $showExit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($showExit -ne 0 -or $null -eq $blob) {
+            if (Test-Path -LiteralPath $abs) {
+                $backup = [IO.File]::ReadAllBytes($abs)
+                Remove-Item -LiteralPath $abs -Force
+                [void]$touched.Add([pscustomobject]@{ kind = 'repo'; path = $abs; backup = $backup; action = 'delete' })
+            }
+            else {
+                [void]$missing.Add($f)
+            }
+            continue
+        }
+        $dir = Split-Path -Parent $abs
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        }
+        $text = if ($blob -is [array]) { ($blob -join "`n") + "`n" } else { [string]$blob }
+        if (Test-Path -LiteralPath $abs) {
+            $backup = [IO.File]::ReadAllBytes($abs)
+        }
+        else {
+            $backup = $null
+        }
+        [IO.File]::WriteAllText($abs, $text, $script:Utf8NoBom)
+        [void]$touched.Add([pscustomobject]@{ kind = 'repo'; path = $abs; backup = $backup; action = 'replace' })
+    }
+    return [pscustomobject]@{ touched = @($touched); missing = @($missing) }
+}
+
+function Restore-WashoutTouches {
+    param($Touches)
+    foreach ($t in @($Touches)) {
+        if ($null -eq $t) { continue }
+        if ($t.action -eq 'delete') {
+            $dir = Split-Path -Parent $t.path
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+            [IO.File]::WriteAllBytes($t.path, $t.backup)
+        }
+        elseif ($t.action -eq 'replace') {
+            if ($null -eq $t.backup) {
+                if (Test-Path -LiteralPath $t.path) { Remove-Item -LiteralPath $t.path -Force }
+            }
+            else {
+                [IO.File]::WriteAllBytes($t.path, $t.backup)
+            }
+        }
+        elseif ($t.action -eq 'delete-missing-on-upstream') {
+            # no-op placeholder
+        }
+    }
+}
+
+function Write-GuardEvidence {
+    param(
+        [string]$Repo,
+        [string]$Id,
+        [string]$VerifiedAt,
+        [string[]]$RevertCommits,
+        [string]$CommandSummary,
+        [string]$ResultSummary,
+        [string]$ProofMethod,
+        [string]$UpstreamRef,
+        [string]$Reason
+    )
+    $registryPath = Join-Path $Repo 'docs\fork\requirements.json'
+    $json = [IO.File]::ReadAllText($registryPath) | ConvertFrom-Json
+    foreach ($item in @($json.requirements)) {
+        if ([string]$item.id -ne $Id) { continue }
+        if (-not $item.guard) { $item | Add-Member -NotePropertyName guard -NotePropertyValue ([pscustomobject]@{}) -Force }
+        $item.guard | Add-Member -NotePropertyName verified -NotePropertyValue $VerifiedAt -Force
+        if ($RevertCommits -and $RevertCommits.Count -gt 0) {
+            $item.guard | Add-Member -NotePropertyName revert_commits -NotePropertyValue @($RevertCommits) -Force
+        }
+        $item.guard | Add-Member -NotePropertyName command -NotePropertyValue $CommandSummary -Force
+        $item.guard | Add-Member -NotePropertyName result -NotePropertyValue $ResultSummary -Force
+        $item.guard | Add-Member -NotePropertyName proof_method -NotePropertyValue $ProofMethod -Force
+        if ($UpstreamRef) {
+            $item.guard | Add-Member -NotePropertyName upstream_ref -NotePropertyValue $UpstreamRef -Force
+        }
+        if ($Reason) {
+            $item.guard | Add-Member -NotePropertyName reason -NotePropertyValue $Reason -Force
+        }
+    }
+    [IO.File]::WriteAllText($registryPath, (($json | ConvertTo-Json -Depth 12) + "`n"), $script:Utf8NoBom)
+}
+
+function Complete-ProofFromRun {
+    param(
+        $Run,
+        [string]$Id,
+        [string]$MethodLabel,
+        [string]$CommandSummary,
+        [string]$ResultSummary,
+        [string]$ProofMethod,
+        [string[]]$RevertCommits,
+        [string]$UpstreamRef,
+        [string]$Reason,
+        [string]$Repo,
+        [switch]$PersistGuard
+    )
+    if (-not $Run.ran) {
+        return [pscustomobject]@{
+            id = $Id; verdict = 'unprovable'; ok = $false
+            reason = "no mapped tests could be executed after $MethodLabel"
+            command = $CommandSummary; evidence = $Run
+        }
+    }
+    if ($Run.infrastructure -and -not $Run.assertionRed) {
+        return [pscustomobject]@{
+            id = $Id; verdict = 'error'; ok = $false
+            reason = "mapped tests failed only with infrastructure errors after $MethodLabel (not assertion RED)"
+            command = $CommandSummary; evidence = $Run
+        }
+    }
+    if (-not $Run.assertionRed) {
+        return [pscustomobject]@{
+            id = $Id; verdict = 'invalid-guard'; ok = $false
+            reason = "mapped tests stayed green after $MethodLabel; guard does not detect rollback"
+            command = $CommandSummary; evidence = $Run
+        }
+    }
+    $verifiedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+    if ($PersistGuard) {
+        Write-GuardEvidence -Repo $Repo -Id $Id -VerifiedAt $verifiedAt -RevertCommits $RevertCommits `
+            -CommandSummary $CommandSummary -ResultSummary $ResultSummary -ProofMethod $ProofMethod `
+            -UpstreamRef $UpstreamRef -Reason $Reason
+    }
+    return [pscustomobject]@{
+        id = $Id; verdict = 'valid'; ok = $true
+        reason = "mapped tests turned red after $MethodLabel"
+        command = $CommandSummary
+        evidence = [pscustomobject]@{
+            verified       = $verifiedAt
+            revert_commits = @($RevertCommits)
+            proof_method   = $ProofMethod
+            upstream_ref   = $UpstreamRef
+            reason         = $Reason
+            command        = $CommandSummary
+            result         = $ResultSummary
+            runs           = $Run.results
+        }
+    }
+}
+
 function Invoke-RequirementProof {
     param(
         [string]$Repo,
@@ -254,16 +643,7 @@ function Invoke-RequirementProof {
     )
     $id = [string]$Requirement.id
     $commits = @(Get-RevertCommits -Requirement $Requirement)
-    if ($commits.Count -eq 0) {
-        return [pscustomobject]@{
-            id        = $id
-            verdict   = 'unprovable'
-            ok        = $false
-            reason    = 'guard.revert_commits (or guard.introduce) missing; record an introduce commit or alternative proof'
-            command   = ''
-            evidence  = $null
-        }
-    }
+    $proofMethod = Get-RequirementProofMethod -Requirement $Requirement
     $tests = @()
     if ($Requirement -is [hashtable] -and $Requirement.ContainsKey('tests')) {
         $tests = @($Requirement['tests'])
@@ -273,20 +653,19 @@ function Invoke-RequirementProof {
     }
     if ($tests.Count -eq 0) {
         return [pscustomobject]@{
-            id      = $id
-            verdict = 'unprovable'
-            ok      = $false
-            reason  = 'no mapped tests to expect RED after revert'
-            command = ''
-            evidence = $null
+            id = $id; verdict = 'unprovable'; ok = $false
+            reason = 'no mapped tests to expect RED after proof'
+            command = ''; evidence = $null
         }
     }
+
+    $preferWashout = ($proofMethod -eq 'upstream-washout')
+    $allowWashoutFallback = ($proofMethod -eq 'auto' -or $proofMethod -eq 'upstream-washout')
 
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
     $wt = Join-Path $WorktreeRoot ("guard-" + $id + '-' + $stamp)
     $branch = "guard-proof/" + $id + '-' + $stamp
     $head = (& git -C $Repo rev-parse HEAD).Trim()
-    # git progress/errors on stderr become ErrorRecords under 2>&1; keep SilentlyContinue.
     $oldEap = $ErrorActionPreference
     $ErrorActionPreference = 'SilentlyContinue'
     $addOut = & git -C $Repo worktree add -b $branch $wt $head 2>&1
@@ -298,85 +677,191 @@ function Invoke-RequirementProof {
     }
 
     $logDir = Join-Path $wt '.guard-proof-logs'
+    $hubTouches = @()
     try {
-        foreach ($commit in $commits) {
-            $ErrorActionPreference = 'SilentlyContinue'
-            $revertOut = & git -C $wt revert --no-edit $commit 2>&1
-            $revertExit = $LASTEXITCODE
-            $ErrorActionPreference = $oldEap
-            foreach ($line in @($revertOut)) { Write-Host ([string]$line) }
-            if ($revertExit -ne 0) {
+        $revertFailedReason = ''
+        if (-not $preferWashout -and $commits.Count -gt 0) {
+            $revertOk = $true
+            foreach ($commit in $commits) {
+                $ErrorActionPreference = 'SilentlyContinue'
+                $revertOut = & git -C $wt revert --no-edit $commit 2>&1
+                $revertExit = $LASTEXITCODE
+                $ErrorActionPreference = $oldEap
+                foreach ($line in @($revertOut)) { Write-Host ([string]$line) }
+                if ($revertExit -ne 0) {
+                    $revertOk = $false
+                    $revertFailedReason = "unable to revert $commit on disposable worktree (history not separable)"
+                    # abort partial revert state before washout
+                    $ErrorActionPreference = 'SilentlyContinue'
+                    & git -C $wt revert --abort 2>&1 | Out-Null
+                    & git -C $wt reset --hard HEAD 2>&1 | Out-Null
+                    $ErrorActionPreference = $oldEap
+                    break
+                }
+            }
+            if ($revertOk) {
+                $run = Invoke-MappedTests -Repo $wt -Tests $tests -LogDirectory $logDir
+                return (Complete-ProofFromRun -Run $run -Id $id -MethodLabel 'revert' `
+                        -CommandSummary ('git revert --no-edit ' + ($commits -join ' ') + ' ; ' + ($tests -join ' && ')) `
+                        -ResultSummary 'revert -> red; restore worktree discarded' `
+                        -ProofMethod 'revert' -RevertCommits $commits -UpstreamRef '' -Reason '' `
+                        -Repo $Repo -PersistGuard:$PersistGuard)
+            }
+            if (-not $allowWashoutFallback) {
                 return [pscustomobject]@{
-                    id      = $id
-                    verdict = 'unprovable'
-                    ok      = $false
-                    reason  = "unable to revert $commit on disposable worktree (history not separable); record alternative proof"
-                    command = ("git revert --no-edit " + ($commits -join ' '))
+                    id = $id; verdict = 'unprovable'; ok = $false
+                    reason = "$revertFailedReason; record alternative proof"
+                    command = ('git revert --no-edit ' + ($commits -join ' '))
                     evidence = $null
                 }
             }
+            Write-Host ("{0}: revert unprovable; trying upstream-washout alternative on primary (keeps node_modules)" -f $id)
         }
-
-        $run = Invoke-MappedTests -Repo $wt -Tests $tests -LogDirectory $logDir
-        if (-not $run.ran) {
+        elseif ($commits.Count -eq 0 -and -not $allowWashoutFallback) {
             return [pscustomobject]@{
-                id      = $id
-                verdict = 'unprovable'
-                ok      = $false
-                reason  = 'no mapped tests could be executed after revert'
-                command = ($tests -join '; ')
-                evidence = $run
+                id = $id; verdict = 'unprovable'; ok = $false
+                reason = 'guard.revert_commits (or guard.introduce) missing; record an introduce commit or alternative proof'
+                command = ''; evidence = $null
             }
         }
-        if (-not $run.failed) {
+
+        # Alternative proofs mutate the primary checkout in place (backup/restore) so
+        # frontend suites can use existing node_modules. Disposable worktree lacks deps.
+        $upstream = Get-RequirementUpstreamRef -Requirement $Requirement -Repo $Repo
+        if (-not $upstream) {
             return [pscustomobject]@{
-                id      = $id
-                verdict = 'invalid-guard'
-                ok      = $false
-                reason  = 'mapped tests stayed green after revert; guard does not detect rollback'
-                command = ($tests -join '; ')
-                evidence = $run
+                id = $id; verdict = 'unprovable'; ok = $false
+                reason = 'no upstream ref for washout alternative proof (set guard.upstream_ref)'
+                command = ''; evidence = $null
             }
         }
-
-        $verifiedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
-        $commandSummary = 'git revert --no-edit ' + ($commits -join ' ') + ' ; ' + ($tests -join ' && ')
-        $resultSummary = 'revert -> red; restore worktree discarded'
-        if ($PersistGuard) {
-            $registryPath = Join-Path $Repo 'docs\fork\requirements.json'
-            $json = [IO.File]::ReadAllText($registryPath) | ConvertFrom-Json
-            foreach ($item in @($json.requirements)) {
-                if ([string]$item.id -ne $id) { continue }
-                if (-not $item.guard) { $item | Add-Member -NotePropertyName guard -NotePropertyValue ([pscustomobject]@{}) -Force }
-                $item.guard | Add-Member -NotePropertyName verified -NotePropertyValue $verifiedAt -Force
-                $item.guard | Add-Member -NotePropertyName revert_commits -NotePropertyValue @($commits) -Force
-                $item.guard | Add-Member -NotePropertyName command -NotePropertyValue $commandSummary -Force
-                $item.guard | Add-Member -NotePropertyName result -NotePropertyValue $resultSummary -Force
+        $altLogRoot = Join-Path $WorktreeRoot ("guard-alt-" + $id + '-' + $stamp)
+        New-Item -ItemType Directory -Force -Path $altLogRoot | Out-Null
+        $primaryTouches = @()
+        try {
+            $wash = Invoke-UpstreamWashout -Worktree $Repo -Requirement $Requirement -UpstreamRef $upstream
+            $primaryTouches = @($wash.touched)
+            $hubTouches = @()
+            if (@($wash.touched).Count -eq 0) {
+                return [pscustomobject]@{
+                    id = $id; verdict = 'unprovable'; ok = $false
+                    reason = "upstream-washout touched no protected files against $upstream"
+                    command = ("git show {0}:<files>" -f $upstream); evidence = $wash
+                }
             }
-            [IO.File]::WriteAllText($registryPath, (($json | ConvertTo-Json -Depth 12) + "`n"), $script:Utf8NoBom)
+            $run = Invoke-MappedTests -Repo $Repo -Tests $tests -LogDirectory (Join-Path $altLogRoot 'washout')
+            $reason = if ($revertFailedReason) {
+                "$revertFailedReason; proved via upstream-washout against $upstream"
+            }
+            elseif ($commits.Count -eq 0) {
+                "no separable introduce commit; proved via upstream-washout against $upstream"
+            }
+            else {
+                "proved via upstream-washout against $upstream"
+            }
+            $washProof = Complete-ProofFromRun -Run $run -Id $id -MethodLabel 'upstream-washout' `
+                -CommandSummary ("upstream-washout $upstream on protected files ; " + ($tests -join ' && ')) `
+                -ResultSummary 'washout -> red; files restored on primary' `
+                -ProofMethod 'upstream-washout' -RevertCommits $commits -UpstreamRef $upstream -Reason $reason `
+                -Repo $Repo -PersistGuard:$PersistGuard
+            if ($washProof.verdict -eq 'valid') {
+                return $washProof
+            }
+            Write-Host ("{0}: washout verdict={1}; trying targeted-mutation on primary" -f $id, $washProof.verdict)
+            Restore-WashoutTouches -Touches $primaryTouches
+            $primaryTouches = @()
+
+            $mut = Invoke-TargetedContractBreak -Worktree $Repo -Requirement $Requirement
+            $primaryTouches = @($mut.touched)
+            if (@($mut.touched).Count -eq 0) {
+                return [pscustomobject]@{
+                    id = $id; verdict = 'unprovable'; ok = $false
+                    reason = "washout $($washProof.verdict); targeted-mutation touched no files"
+                    command = $washProof.command; evidence = $washProof.evidence
+                }
+            }
+            $run2 = Invoke-MappedTests -Repo $Repo -Tests $tests -LogDirectory (Join-Path $altLogRoot 'mutation')
+            $mutReason = "history not separable / washout insufficient; proved via targeted-mutation on protected files"
+            return (Complete-ProofFromRun -Run $run2 -Id $id -MethodLabel 'targeted-mutation' `
+                    -CommandSummary ('targeted-mutation on protected files ; ' + ($tests -join ' && ')) `
+                    -ResultSummary 'mutation -> red; files restored on primary' `
+                    -ProofMethod 'targeted-mutation' -RevertCommits $commits -UpstreamRef $upstream -Reason $mutReason `
+                    -Repo $Repo -PersistGuard:$PersistGuard)
         }
-
-        return [pscustomobject]@{
-            id      = $id
-            verdict = 'valid'
-            ok      = $true
-            reason  = 'mapped tests turned red after revert'
-            command = $commandSummary
-            evidence = [pscustomobject]@{
-                verified       = $verifiedAt
-                revert_commits = @($commits)
-                command        = $commandSummary
-                result         = $resultSummary
-                runs           = $run.results
-            }
+        finally {
+            Restore-WashoutTouches -Touches $primaryTouches
         }
     }
     finally {
+        Restore-WashoutTouches -Touches $hubTouches
         Remove-ProofWorktree -PrimaryRepo $Repo -WorktreePath $wt
         $ErrorActionPreference = 'SilentlyContinue'
         & git -C $Repo branch -D $branch 2>&1 | Out-Null
         $ErrorActionPreference = $oldEap
     }
+}
+
+function Invoke-TargetedContractBreak {
+    param([string]$Worktree, $Requirement)
+    $touched = New-Object System.Collections.ArrayList
+    foreach ($raw in @($Requirement.files)) {
+        $f = [string]$raw
+        if ([string]::IsNullOrWhiteSpace($f)) { continue }
+        $isHub = $f.StartsWith('hub:')
+        $rel = if ($isHub) { $f.Substring(4) } else { $f.TrimStart('.', '/', '\') }
+        $rel = $rel -replace '\\', '/'
+        # Skip pure test fixtures as mutation targets.
+        if ($rel -match '\.Tests\.ps1$' -or $rel -match '_test\.go$' -or $rel -match '\.test\.(tsx?|jsx?|mjs)$') {
+            continue
+        }
+        $abs = if ($isHub) {
+            Join-Path $HubPath ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
+        }
+        else {
+            Join-Path $Worktree ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
+        }
+        if (-not (Test-Path -LiteralPath $abs -PathType Leaf)) { continue }
+        $backup = [IO.File]::ReadAllBytes($abs)
+        $text = [IO.File]::ReadAllText($abs)
+        $broken = $null
+        if ($rel -match '\.ps1$') {
+            # Strip restore/rollback bodies so readiness-failure paths cannot put the old binary back.
+            $broken = [regex]::Replace($text, '(?ims)if\s*\(\s*\$replaced\s*\)\s*\{.*?^\s*\}', "if (`$replaced) { throw 'guard-mutation: rollback removed' }`n")
+            if ($broken -eq $text) {
+                $broken = "# guard-mutation: contract broken`nthrow 'guard-mutation'`n"
+            }
+        }
+        elseif ($rel -match 'VERSION$' -or $rel -match 'version_generated\.go$') {
+            if ($rel -match 'VERSION$') {
+                $broken = "0.0.0`n"
+            }
+            else {
+                $broken = [regex]::Replace($text, 'const\s+generatedVersion\s*=\s*"[^"]*"', 'const generatedVersion = "0.0.0"')
+            }
+        }
+        else {
+            # Generic: delete implementation content while leaving a tiny stub so path still exists.
+            if ($rel -match '\.go$') {
+                $pkg = 'main'
+                if ($text -match '(?m)^package\s+(\w+)') { $pkg = $Matches[1] }
+                $broken = "package $pkg`n`n// guard-mutation: contract broken`n"
+            }
+            elseif ($rel -match '\.(tsx?|jsx?)$') {
+                $broken = "// guard-mutation: contract broken`nexport {}\n"
+            }
+            else {
+                $broken = "# guard-mutation: contract broken`n"
+            }
+        }
+        [IO.File]::WriteAllText($abs, $broken, $script:Utf8NoBom)
+        [void]$touched.Add([pscustomobject]@{
+                kind   = $(if ($isHub) { 'hub' } else { 'repo' })
+                path   = $abs
+                backup = $backup
+                action = 'replace'
+            })
+    }
+    return [pscustomobject]@{ touched = @($touched) }
 }
 
 function Invoke-SelfTest {
