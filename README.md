@@ -14,6 +14,10 @@ CPA 是用于统一发布和管理 SPEC 的主库。实现阶段，再将 SPEC �
 
 新的 SPEC 统一提交到本库的 GitHub Issues；实现时再关联到具体子库。
 
+## Fork 回归门禁
+
+合并任一 Ex 子库的 upstream 之后，按 [docs/fork/regression-gate.md](docs/fork/regression-gate.md) 跑 blast → L1 → L2，并对 P0 做回退证明（`ops/verify-fork-guards.ps1`）。SKIP 与基线不是通过；全绿才 push。
+
 > 各子库的已完成大功能与 issue 去重索引已写入各自 README.md。归档更新时间：2026-11-09 08:34:40 SGT（UTC+08:00）。
 
 ## 当前重点大项

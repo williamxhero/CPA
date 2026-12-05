@@ -24,6 +24,7 @@ if (-not $Path) {
         (Join-Path $PSScriptRoot 'CatalogWindow.Tests.ps1'),
         (Join-Path $PSScriptRoot 'ForkRequirements.Tests.ps1'),
         (Join-Path $PSScriptRoot 'ForkRegression.Tests.ps1'),
+        (Join-Path $PSScriptRoot 'ForkGuards.Tests.ps1'),
         (Join-Path $PSScriptRoot 'DeployLocalCpaCore.Tests.ps1')
     )
 }

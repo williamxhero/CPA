@@ -22,6 +22,7 @@
 !/ops/catalog-identity-guard.ps1
 !/ops/check-fork-requirements.ps1
 !/ops/run-fork-regression.ps1
+!/ops/verify-fork-guards.ps1
 !/ops/regression-baseline.json
 !/ops/read-fork-web-test.cjs
 !/ops/read-fork-unittest.py
@@ -40,9 +41,11 @@
 !/ops/tests/CatalogWindow.Tests.ps1
 !/ops/tests/ForkRequirements.Tests.ps1
 !/ops/tests/ForkRegression.Tests.ps1
+!/ops/tests/ForkGuards.Tests.ps1
 !/ops/tests/DeployLocalCpaCore.Tests.ps1
 !/ops/tests/run-tests.ps1
 
 # Ops documentation (written by a later ticket)
 !/docs/ops/
 !/docs/ops/*
+!/docs/fork/regression-gate.md
