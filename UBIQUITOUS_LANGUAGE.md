@@ -146,6 +146,21 @@ _Avoid_：凭证管理、凭证、免费接入。
 
 - 额度耗尽、`401`、`402`、永久 `403`、取消、手动禁用、调度拒绝、准入拒绝：不计次数，本请求不再选回这条凭证。
 
+## 最小重试间隔
+
+同一次请求里，同一条凭证因瞬时错误再试之前要等的最短时间。实际等待是正数 `Retry-After` 与本值的较大者。
+
+**算：**
+
+- 上游给出正数 `Retry-After`（秒，或未来的 HTTP 日期折成剩余秒）：与本值取较大者后等待。
+- 没有有效 `Retry-After`：只等本值。本值小于等于 0 则这段等待是 0。
+- 本值小于等于 0，但仍有正数 `Retry-After`：等满 `Retry-After`。
+
+**不算：**
+
+- 换成另一条凭证，或换成另一个接入：不等这一段。
+- 把本值当成等待上限，或因为 `Retry-After` 更长就放弃这条接入。
+
 ## 哪些证据算“明确耗尽拒绝”
 
 只认上游对真实推理请求返回的错误体，且结构化表达了资金耗尽：结构化代码（`insufficient_user_quota`、`insufficient_balance`、`insufficient_quota`、`credit_balance_exhausted`、`billing_hard_limit_reached`、`insufficient_credits`、`no_credits_remaining`、`quota_exhausted`、`quota_exceeded`）或中文资金不足措辞（余额不足／额度不足／资金不足／余额已用尽／额度已用尽／所余资金不足／预扣费额度失败）。命中后只暂停**收到该拒绝的那一条凭证**的全部模型，不连坐同平台其它 key 或其它接入，也不需要逐凭证额度策略。
