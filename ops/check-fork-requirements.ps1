@@ -1116,23 +1116,28 @@ if ($RepoPath.Count -eq 0) {
 
 $candidates = New-Object System.Collections.ArrayList
 $results = New-Object System.Collections.ArrayList
-foreach ($entry in $RepoPath) {
-    if ($entry -eq 'all') {
-        $hub = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HubPath)
-        $rootFailure = Get-RootPathFailure $hub
-        if ($rootFailure) {
-            $results.Add((New-RepositoryPathFailure $HubPath $rootFailure)) | Out-Null
+foreach ($rawEntry in $RepoPath) {
+    if ([string]::IsNullOrWhiteSpace($rawEntry)) { continue }
+    foreach ($entry in @($rawEntry -split ',')) {
+        $entry = $entry.Trim()
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        if ($entry -eq 'all') {
+            $hub = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HubPath)
+            $rootFailure = Get-RootPathFailure $hub
+            if ($rootFailure) {
+                $results.Add((New-RepositoryPathFailure $HubPath $rootFailure)) | Out-Null
+                continue
+            }
+            $directories = @(Get-ChildItem -LiteralPath $hub -Directory -Filter 'CPA-*' -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+            if ($directories.Count -eq 0) {
+                Write-Output "no CPA-* directories found under HubPath: $HubPath; supply -HubPath or an explicit -RepoPath"
+                exit 2
+            }
+            foreach ($directory in $directories) { $candidates.Add($directory.FullName) | Out-Null }
             continue
         }
-        $directories = @(Get-ChildItem -LiteralPath $hub -Directory -Filter 'CPA-*' -Force -ErrorAction SilentlyContinue | Sort-Object Name)
-        if ($directories.Count -eq 0) {
-            Write-Output "no CPA-* directories found under HubPath: $HubPath; supply -HubPath or an explicit -RepoPath"
-            exit 2
-        }
-        foreach ($directory in $directories) { $candidates.Add($directory.FullName) | Out-Null }
-        continue
+        $candidates.Add($entry) | Out-Null
     }
-    $candidates.Add($entry) | Out-Null
 }
 
 $seenRepositories = @{}

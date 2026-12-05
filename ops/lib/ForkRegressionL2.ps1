@@ -1,4 +1,4 @@
-# L2 suite adapters for ops/run-fork-regression.ps1 (CPA #125).
+﻿# L2 suite adapters for ops/run-fork-regression.ps1 (CPA #125).
 # Dot-sourced by the runner; not executed alone.
 
 function Get-ForkRegressionBaseline {
@@ -94,14 +94,47 @@ function Get-L2JobsForRepository {
         }
         '^CPA-Manager-Plus-ex$' {
             $server = Join-Path $RepoPath 'apps\manager-server'
+            $qwenEnv = @{}
+            $qwenCanonical = ''
+            $receiptPath = Join-Path $RepoPath 'providers\qwen\CPA_QWEN_SOURCE.json'
+            $wantedCommit = ''
+            if (Test-Path -LiteralPath $receiptPath -PathType Leaf) {
+                try {
+                    $receipt = [IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
+                    if ($receipt.canonical -and $receipt.canonical.commit) {
+                        $wantedCommit = [string]$receipt.canonical.commit
+                    }
+                }
+                catch { $wantedCommit = '' }
+            }
+            foreach ($candidate in @(
+                    $env:CPA_QWEN_CANONICAL_SOURCE,
+                    (Join-Path $HubPath 'CPA-Qwen'),
+                    (Join-Path (Split-Path -Parent $HubPath) 'CPA-Qwen')
+                )) {
+                if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Container)) { continue }
+                $full = [IO.Path]::GetFullPath($candidate)
+                if ($wantedCommit) {
+                    $head = (& git -C $full rev-parse HEAD 2>$null)
+                    if (-not $head) { continue }
+                    if (-not $head.StartsWith($wantedCommit) -and $wantedCommit -ne $head.Trim()) {
+                        # allow full SHA equality only
+                        if (([string]$head).Trim().ToLowerInvariant() -ne $wantedCommit.ToLowerInvariant()) { continue }
+                    }
+                }
+                $qwenCanonical = $full
+                break
+            }
+            if ($qwenCanonical) { $qwenEnv['CPA_QWEN_CANONICAL_SOURCE'] = $qwenCanonical }
+            if ($core) { $qwenEnv['CPA_COMPATIBLE_CORE_SOURCE'] = $core }
             [void]$jobs.Add((New-L2Job -Id 'manager-go' -Repository $name -Name 'manager-server go test ./...' -WorkingDirectory $server -File 'go' -ArgumentList @('test', './...')))
             [void]$jobs.Add((New-L2Job -Id 'manager-web-test' -Repository $name -Name 'npm run test:web' -WorkingDirectory $RepoPath -File 'npm' -ArgumentList @('run', 'test:web')))
             [void]$jobs.Add((New-L2Job -Id 'manager-lint' -Repository $name -Name 'npm run lint' -WorkingDirectory $RepoPath -File 'npm' -ArgumentList @('run', 'lint')))
             [void]$jobs.Add((New-L2Job -Id 'manager-typecheck' -Repository $name -Name 'npm run type-check' -WorkingDirectory $RepoPath -File 'npm' -ArgumentList @('run', 'type-check')))
             [void]$jobs.Add((New-L2Job -Id 'manager-build' -Repository $name -Name 'npm run build' -WorkingDirectory $RepoPath -File 'npm' -ArgumentList @('run', 'build')))
-            [void]$jobs.Add((New-L2Job -Id 'manager-qwen-packaged' -Repository $name -Name 'packaged Qwen quota node test' -WorkingDirectory $RepoPath -File 'node' -ArgumentList @('--test', 'tests/providers/qwenPackagedQuota.test.mjs')))
+            [void]$jobs.Add((New-L2Job -Id 'manager-qwen-packaged' -Repository $name -Name 'packaged Qwen quota node test' -WorkingDirectory $RepoPath -File 'node' -ArgumentList @('--test', 'tests/providers/qwenPackagedQuota.test.mjs') -Environment $qwenEnv))
             [void]$jobs.Add((New-L2Job -Id 'manager-windows-rollback' -Repository $name -Name 'windows deploy rolled-back fixture' -WorkingDirectory $RepoPath -File 'powershell.exe' -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', 'tests/windows/deploy-cpamp.test.ps1', '-Case', 'rolled-back')))
-            [void]$jobs.Add((New-L2Job -Id 'manager-providers-go' -Repository $name -Name 'npm run test:providers' -WorkingDirectory $RepoPath -File 'npm' -ArgumentList @('run', 'test:providers')))
+            [void]$jobs.Add((New-L2Job -Id 'manager-providers-go' -Repository $name -Name 'npm run test:providers' -WorkingDirectory $RepoPath -File 'npm' -ArgumentList @('run', 'test:providers') -Environment $qwenEnv))
         }
         '^CPA-OpenCode-ex$' {
             [void]$jobs.Add((New-L2Job -Id 'opencode-go' -Repository $name -Name 'go test ./...' -WorkingDirectory $RepoPath -File 'go' -ArgumentList @('test', './...')))
@@ -119,7 +152,7 @@ function Get-L2JobsForRepository {
             }
         }
         '^CPA-Usage-Keeper-ex$' {
-            [void]$jobs.Add((New-L2Job -Id 'keeper-go' -Repository $name -Name 'go test ./...' -WorkingDirectory $RepoPath -File 'go' -ArgumentList @('test', './...')))
+            [void]$jobs.Add((New-L2Job -Id 'keeper-go' -Repository $name -Name 'go test ./...' -WorkingDirectory $RepoPath -File 'go' -ArgumentList @('test', './...') -Environment @{ CGO_ENABLED = '1' }))
             $web = Join-Path $RepoPath 'web'
             [void]$jobs.Add((New-L2Job -Id 'keeper-web-test' -Repository $name -Name 'vitest run' -WorkingDirectory $web -File 'npm' -ArgumentList @('run', 'test')))
             [void]$jobs.Add((New-L2Job -Id 'keeper-lint' -Repository $name -Name 'eslint' -WorkingDirectory $web -File 'npm' -ArgumentList @('run', 'lint')))
@@ -351,12 +384,15 @@ function Invoke-L2Stage {
     $gateFailed = $false
 
     foreach ($repo in $RepoPaths) {
-        $jobs = @(Get-L2JobsForRepository -RepoPath $repo -HubPath $HubPath -CoreSource $CoreSource)
+        # Get-L2JobsForRepository returns ,$array — do not wrap with @() or it nests.
+        $jobs = Get-L2JobsForRepository -RepoPath $repo -HubPath $HubPath -CoreSource $CoreSource
+        if ($null -eq $jobs) { $jobs = @() }
+        elseif ($jobs -isnot [System.Array]) { $jobs = @($jobs) }
         if ($JobFilter) {
             $jobs = @($jobs | Where-Object { & $JobFilter $_ })
         }
         foreach ($job in $jobs) {
-            $result = Invoke-L2Job -Job $job -LogDirectory (Join-Path $logRoot $job.repository)
+            $result = Invoke-L2Job -Job $job -LogDirectory (Join-Path $logRoot ([string]$job.repository))
             if (-not $result.skipped -and -not $result.ok) {
                 $map = Map-FailuresToRequirements -RepoPath $repo -FailedTests $result.failedTests -JobName $result.name
                 $result.mapped = $map.mapped

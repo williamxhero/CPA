@@ -77,19 +77,23 @@ function New-UtcStamp {
 function Resolve-RepoPaths {
     param([string[]]$Entries, [string]$Hub, [switch]$IncludeHub)
     $resolved = New-Object System.Collections.ArrayList
-    foreach ($entry in $Entries) {
-        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
-        if ($entry -eq 'all') {
-            $dirs = @(Get-ChildItem -LiteralPath $Hub -Directory -Filter 'CPA-*' -Force -ErrorAction SilentlyContinue | Sort-Object Name)
-            foreach ($d in $dirs) { [void]$resolved.Add($d.FullName) }
-            if ($IncludeHub) { [void]$resolved.Add($Hub) }
-            continue
+    foreach ($rawEntry in $Entries) {
+        if ([string]::IsNullOrWhiteSpace($rawEntry)) { continue }
+        foreach ($entry in @($rawEntry -split ',')) {
+            $entry = $entry.Trim()
+            if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+            if ($entry -eq 'all') {
+                $dirs = @(Get-ChildItem -LiteralPath $Hub -Directory -Filter 'CPA-*' -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+                foreach ($d in $dirs) { [void]$resolved.Add($d.FullName) }
+                if ($IncludeHub) { [void]$resolved.Add($Hub) }
+                continue
+            }
+            if ($entry -match '[\\/]' -or [IO.Path]::IsPathRooted($entry)) {
+                [void]$resolved.Add([IO.Path]::GetFullPath($entry))
+                continue
+            }
+            [void]$resolved.Add([IO.Path]::GetFullPath((Join-Path $Hub $entry)))
         }
-        if ($entry -match '[\\/]' -or [IO.Path]::IsPathRooted($entry)) {
-            [void]$resolved.Add([IO.Path]::GetFullPath($entry))
-            continue
-        }
-        [void]$resolved.Add([IO.Path]::GetFullPath((Join-Path $Hub $entry)))
     }
     $seen = @{}
     $unique = New-Object System.Collections.ArrayList
@@ -130,10 +134,9 @@ function Read-RegistryFiles {
 
 function Invoke-L1Stage {
     param([string[]]$RepoPaths, [string]$Hub)
-    $args = @('-NoProfile', '-File', $script:Checker, '-HubPath', $Hub, '-Json')
-    foreach ($repo in $RepoPaths) {
-        $args += @('-RepoPath', $repo)
-    }
+    # powershell.exe -File cannot bind repeated -RepoPath; pass one CSV token.
+    $repoCsv = ($RepoPaths | ForEach-Object { $_.TrimEnd('\', '/') }) -join ','
+    $args = @('-NoProfile', '-File', $script:Checker, '-HubPath', $Hub, '-Json', '-RepoPath', $repoCsv)
     $raw = & powershell.exe @args 2>&1
     $exit = $LASTEXITCODE
     $text = ($raw | Out-String).Trim()
@@ -152,10 +155,16 @@ function Invoke-L1Stage {
 function Resolve-UpstreamRef {
     param([string]$Repo, [string]$Preferred)
     if ($Preferred) { return $Preferred }
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
     foreach ($candidate in @('upstream/main', 'origin/main')) {
         & git -C $Repo rev-parse --verify $candidate 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { return $candidate }
+        if ($LASTEXITCODE -eq 0) {
+            $ErrorActionPreference = $oldEap
+            return $candidate
+        }
     }
+    $ErrorActionPreference = $oldEap
     return ''
 }
 
@@ -184,13 +193,17 @@ function Invoke-BlastStage {
             if ($path) { $changedSet[$path.Replace('\', '/')] = $true }
         }
         $hit = New-Object System.Collections.ArrayList
-        foreach ($req in @(Read-RegistryFiles -Repo $repo)) {
+        # Read-RegistryFiles returns ,$array — do not wrap with @() or id/title nest.
+        $reqs = Read-RegistryFiles -Repo $repo
+        if ($null -eq $reqs) { $reqs = @() }
+        elseif ($reqs -isnot [System.Array]) { $reqs = @($reqs) }
+        foreach ($req in $reqs) {
             foreach ($file in @($req.files)) {
                 $norm = ([string]$file).Replace('\', '/')
                 if ($norm -like 'hub:*') { continue }
                 if ($changedSet.ContainsKey($norm)) {
-                    [void]$hit.Add([pscustomobject]@{ id = $req.id; title = $req.title; file = $norm })
-                    [void]$impacted.Add([pscustomobject]@{ repository = $name; id = $req.id; title = $req.title; file = $norm })
+                    [void]$hit.Add([pscustomobject]@{ id = [string]$req.id; title = [string]$req.title; file = $norm })
+                    [void]$impacted.Add([pscustomobject]@{ repository = $name; id = [string]$req.id; title = [string]$req.title; file = $norm })
                 }
             }
         }

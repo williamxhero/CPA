@@ -231,7 +231,18 @@ function Invoke-MappedTests {
 
 function Remove-ProofWorktree {
     param([string]$PrimaryRepo, [string]$WorktreePath)
-    & powershell.exe -NoProfile -File $script:Cleanup -Repository $PrimaryRepo -Worktree $WorktreePath -Apply -Force | Out-Host
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    # Prefer direct removal; cleanup-git-worktrees may refuse disposable trees
+    # whose gitdir ownership does not match a detached proof parent.
+    $removeOut = & git -C $PrimaryRepo worktree remove --force $WorktreePath 2>&1
+    $removeExit = $LASTEXITCODE
+    $ErrorActionPreference = $oldEap
+    foreach ($line in @($removeOut)) { Write-Host ([string]$line) }
+    if ($removeExit -eq 0 -or -not (Test-Path -LiteralPath $WorktreePath)) { return }
+    $ErrorActionPreference = 'SilentlyContinue'
+    & powershell.exe -NoProfile -File $script:Cleanup -Repository $PrimaryRepo -Worktree $WorktreePath -Apply -Force 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+    $ErrorActionPreference = $oldEap
 }
 
 function Invoke-RequirementProof {
@@ -275,16 +286,26 @@ function Invoke-RequirementProof {
     $wt = Join-Path $WorktreeRoot ("guard-" + $id + '-' + $stamp)
     $branch = "guard-proof/" + $id + '-' + $stamp
     $head = (& git -C $Repo rev-parse HEAD).Trim()
-    & git -C $Repo worktree add -b $branch $wt $head | Out-Host
-    if ($LASTEXITCODE -ne 0) {
+    # git progress/errors on stderr become ErrorRecords under 2>&1; keep SilentlyContinue.
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    $addOut = & git -C $Repo worktree add -b $branch $wt $head 2>&1
+    $addExit = $LASTEXITCODE
+    $ErrorActionPreference = $oldEap
+    foreach ($line in @($addOut)) { Write-Host ([string]$line) }
+    if ($addExit -ne 0) {
         return [pscustomobject]@{ id = $id; verdict = 'error'; ok = $false; reason = 'worktree add failed'; command = ''; evidence = $null }
     }
 
     $logDir = Join-Path $wt '.guard-proof-logs'
     try {
         foreach ($commit in $commits) {
-            & git -C $wt revert --no-edit $commit 2>&1 | Out-Host
-            if ($LASTEXITCODE -ne 0) {
+            $ErrorActionPreference = 'SilentlyContinue'
+            $revertOut = & git -C $wt revert --no-edit $commit 2>&1
+            $revertExit = $LASTEXITCODE
+            $ErrorActionPreference = $oldEap
+            foreach ($line in @($revertOut)) { Write-Host ([string]$line) }
+            if ($revertExit -ne 0) {
                 return [pscustomobject]@{
                     id      = $id
                     verdict = 'unprovable'
@@ -352,7 +373,9 @@ function Invoke-RequirementProof {
     }
     finally {
         Remove-ProofWorktree -PrimaryRepo $Repo -WorktreePath $wt
-        & git -C $Repo branch -D $branch 2>$null | Out-Null
+        $ErrorActionPreference = 'SilentlyContinue'
+        & git -C $Repo branch -D $branch 2>&1 | Out-Null
+        $ErrorActionPreference = $oldEap
     }
 }
 
@@ -488,6 +511,17 @@ if (-not $WorktreeRoot) {
     $WorktreeRoot = Join-Path ([IO.Path]::GetTempPath()) 'cpa-fork-guard-proof'
 }
 New-Item -ItemType Directory -Force -Path $WorktreeRoot | Out-Null
+
+# Expand CSV tokens so powershell.exe -File -Id a,b,c and -Id 'a,b,c' both work.
+$expandedIds = New-Object System.Collections.ArrayList
+foreach ($raw in @($Id)) {
+    if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+    foreach ($part in @($raw -split ',')) {
+        $part = $part.Trim()
+        if ($part) { [void]$expandedIds.Add($part) }
+    }
+}
+$Id = @($expandedIds)
 
 if (-not $Priority -and $Id.Count -eq 0) {
     $Priority = 'P0'
