@@ -49,3 +49,5 @@
 !/docs/ops/
 !/docs/ops/*
 !/docs/fork/regression-gate.md
+
+!/ops/local-qwen-binding-repair.ps1

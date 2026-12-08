@@ -48,24 +48,55 @@ try {
     }
 
     $coreOnly = $false
+    $catalogRepair = $false
     if (Test-Path -LiteralPath $claimedPath) { throw 'unresolved_deploy_request' }
     if (Test-Path -LiteralPath $requestPath -PathType Leaf) {
         Move-Item -LiteralPath $requestPath -Destination $claimedPath
         $ownsClaim = $true
         $request = [IO.File]::ReadAllText($claimedPath) | ConvertFrom-Json
-        if ($request.id -notmatch '^[0-9a-f]{32}$' -or $request.mode -ne 'core-only' -or $request.sha256 -notmatch '^[0-9a-f]{64}$') {
-            throw 'invalid_core_only_request'
+        if ($request.id -notmatch '^[0-9a-f]{32}$') {
+            throw 'invalid_deploy_request_id'
         }
         $requestId = $request.id
-        if (-not [IO.Path]::IsPathRooted($request.source)) { throw 'core_source_not_absolute' }
-        $source = [IO.Path]::GetFullPath($request.source)
-        $coreOnly = $true
+        if ($request.mode -eq 'catalog-identity-repair') {
+            $catalogRepair = $true
+        } elseif ($request.mode -eq 'core-only' -and $request.sha256 -match '^[0-9a-f]{64}$') {
+            if (-not [IO.Path]::IsPathRooted($request.source)) { throw 'core_source_not_absolute' }
+            $source = [IO.Path]::GetFullPath($request.source)
+            $coreOnly = $true
+        } else {
+            throw 'invalid_core_only_request'
+        }
     } else {
         $source = Get-ChildItem -LiteralPath $sourceRoot -Directory -Filter 'local-deploy-output-*' |
             ForEach-Object { Join-Path $_.FullName 'cli-proxy-api.exe' } |
             Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
             Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending |
             Select-Object -First 1
+    }
+    if ($catalogRepair) {
+        # Incident repair for Qwen binding / emptied catalog: stop stack, restore
+        # catalog backup if needed, seal-repair, restart, guard.
+        $repairScript = Join-Path $rootPath 'ops\local-qwen-binding-repair.ps1'
+        if (-not (Test-Path -LiteralPath $repairScript -PathType Leaf)) {
+            throw 'catalog_identity_repair_script_missing'
+        }
+        $repair = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $repairScript, '-Root', $rootPath
+        ) -Wait -PassThru -NoNewWindow
+        if ($repair.ExitCode -ne 0) {
+            throw "catalog_identity_repair_exit_$($repair.ExitCode)"
+        }
+        Write-TaskResult ([ordered]@{
+                success      = $true
+                mode         = 'catalog-identity-repair'
+                requestId    = $requestId
+                startedAt    = $startedAt.ToString('o')
+                finishedAt   = [DateTime]::UtcNow.ToString('o')
+                repairScript = $repairScript
+                repairResult = (Join-Path $rootPath 'ops\local-qwen-binding-repair-result.json')
+            })
+        exit 0
     }
     if (-not $source) {
         throw 'core_source_binary_missing'
