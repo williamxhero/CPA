@@ -93,10 +93,36 @@ function Stop-CPAStack {
     $deadline = (Get-Date).AddSeconds(30)
     do {
         $listening = @(Get-CPAListenerPorts)
-        if ($listening.Count -eq 0) { return }
+        if ($listening.Count -eq 0) { break }
         Start-Sleep -Milliseconds 500
     } while ((Get-Date) -lt $deadline)
-    throw ('CPA listeners remained after stop: ' + ($listening -join ', '))
+    if (@(Get-CPAListenerPorts).Count -gt 0) {
+        throw ('CPA listeners remained after stop: ' + ((Get-CPAListenerPorts) -join ', '))
+    }
+}
+function Wait-CoreBinaryReplaceable([string]$Path, [int]$TimeoutSeconds = 45) {
+    # SCM stop can clear listeners while the image mapping still locks the exe;
+    # wait for exclusive open, force-killing leftover cli-proxy-api if needed.
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -eq 'cli-proxy-api.exe' -or
+                ($_.ExecutablePath -and $_.ExecutablePath -eq $Path)
+            } |
+            ForEach-Object {
+                Write-Log "Force-stopping leftover cli-proxy-api PID=$($_.ProcessId)"
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        try {
+            $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $stream.Dispose()
+            return
+        } catch {
+            Start-Sleep -Milliseconds 500
+        }
+    } while ((Get-Date) -lt $deadline)
+    throw "Core binary still locked after stop: $Path"
 }
 function Start-CPAStack {
     foreach ($name in $startOrder) {
@@ -137,6 +163,7 @@ try {
     Write-Log "Backup created: $backupRoot old=$oldHash source=$sourceHash"
     $serviceChangeStarted = $true
     Stop-CPAStack
+    Wait-CoreBinaryReplaceable -Path $live
     $replaced = $true
     Copy-Item -LiteralPath $source -Destination $live -Force
     $deployedHash = (Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash
