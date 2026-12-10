@@ -162,6 +162,20 @@ _Avoid_：凭证管理、凭证、免费接入。
 - 把本值与正数 `Retry-After` 取较大者。
 - 禁用冷却取消正数 `Retry-After`，或取消额度耗尽后的停止派单。
 
+## 长 Retry-After 换号阈值
+
+秒数，键名 `retry-after-switch-threshold`（及 `routing.retry.retry-after-switch-threshold`），默认 30。同凭证瞬时失败带来的正数 `Retry-After` 大于该值，且本轮还有另一条未试过、合格、现在就能发送的凭证时，不做同凭证等待，立刻换到那条凭证。
+
+**算：**
+
+- `Retry-After=366`、阈值 30、另一条凭证健康：立刻换号。
+- 阈值小于等于 0：本规则关闭，回到「同凭证重试冷却」。
+
+**不算：**
+
+- `Retry-After` 小于等于阈值：仍按同凭证重试冷却只等 `Retry-After`。
+- 只剩当前这一条凭证：仍等 `Retry-After`，不算换号。
+
 ## 哪些证据算“明确耗尽拒绝”
 
 只认上游对真实推理请求返回的错误体，且结构化表达了资金耗尽：结构化代码（`insufficient_user_quota`、`insufficient_balance`、`insufficient_quota`、`credit_balance_exhausted`、`billing_hard_limit_reached`、`insufficient_credits`、`no_credits_remaining`、`quota_exhausted`、`quota_exceeded`）或中文资金不足措辞（余额不足／额度不足／资金不足／余额已用尽／额度已用尽／所余资金不足／预扣费额度失败）。命中后只暂停**收到该拒绝的那一条凭证**的全部模型，不连坐同平台其它 key 或其它接入，也不需要逐凭证额度策略。
