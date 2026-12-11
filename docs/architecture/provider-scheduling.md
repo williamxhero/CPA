@@ -1,5 +1,7 @@
 # CPA 的 Provider 怎么接单、暂停和恢复
 
+> 处理转发失败时，请先查阅[CPA 自恢复原则](../../UBIQUITOUS_LANGUAGE.md#cpa-自恢复原则)。下文的部署状态和等待策略记录的是设计当时的情况。
+
 **状态：目标设计，2026-11-21。** 这份文档约定下一版应该怎样工作，不代表功能已上线。文中产品用词以[统一语言词表](../../UBIQUITOUS_LANGUAGE.md)为准。
 
 **已合入源码、尚未部署的部分。** 本文新增的**明确耗尽拒绝**判定，以及按该证据对收到拒绝的那一条**凭证**做持久暂停（含只读投影与两条恢复命令），已在 Core 源码实现；Manager 侧只把该投影只读转发到付费接入管理页，不新增开关、不写状态。关联 [SPEC #77](https://github.com/williamxhero/CPA/issues/77) 与 tickets [#88](https://github.com/williamxhero/CPA/issues/88)、[#83](https://github.com/williamxhero/CPA/issues/83)、[#84](https://github.com/williamxhero/CPA/issues/84)、[#85](https://github.com/williamxhero/CPA/issues/85)、[#86](https://github.com/williamxhero/CPA/issues/86)。**本机服务尚未部署、未重启，因此尚未生效**；其余段落仍属目标设计。

@@ -2,6 +2,10 @@
 
 CPA 是用于统一发布和管理 SPEC 的主库。实现阶段，再将 SPEC 分配到对应的独立 `CPA-*` 子库；本库不包含源码、不使用 submodule，也不建立 sub-repository 关系。
 
+## CPA 自恢复原则
+
+关于重试、换号、等待和返回错误的条件，见[统一术语表](UBIQUITOUS_LANGUAGE.md#cpa-自恢复原则)。错误分类见[瞬时错误](UBIQUITOUS_LANGUAGE.md#瞬时错误)和[终态错误](UBIQUITOUS_LANGUAGE.md#终态错误)。
+
 ## 子库
 
 | 子库 | GitHub 地址 | 一句话描述 |
