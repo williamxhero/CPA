@@ -121,6 +121,12 @@ _Avoid_：凭证管理、凭证、免费接入。
 
 **实现核对。** 在 `CPA-Core-ex` 中，错误分类见 `internal/clienterror/retry_disposition.go`，同凭证重试与换号见 `sdk/cliproxy/auth/provider_retry_gate.go`，轮次与等待见 `sdk/cliproxy/auth/request_budget.go`，流式恢复见 `sdk/cliproxy/auth/midstream_recovery.go`。相关裁定见 [CPA #201](https://github.com/williamxhero/CPA/issues/201) 和 [CPA #206](https://github.com/williamxhero/CPA/issues/206)。
 
+### 额度接入自动复查
+
+有可信额度查询来源的接入因额度耗尽自动暂停后，后台每 12 小时复查一次。上游预计重置时间更早时，到点另行复查。期间已完成的同一来源手动或定时查询计入这 12 小时，但重置前的读数不能代替到点复查。常规刷新更频繁时沿用该频率，关闭常规刷新仍保留暂停复查。
+
+三种入口共用同一恢复判断。确认同一凭证、同一范围的额度已恢复，即使上游提前重置，也要解除相应的持久暂停和凭证及模型上的额度冷却，恢复派单并更新列表。查询失败、读数过旧或身份变化时保留原有保护。手动停用、认证阻断和其他独立限制继续生效。
+
 ## 请求重试次数
 
 `routing.retry.request-retry` 控制首轮之后能为瞬时错误追加多少轮，默认 `-1`。每轮由 `routing.retry.max-retry-credentials` 限制能尝试的不同凭证数，`0` 表示不限制。
