@@ -6,6 +6,8 @@ CPA 是用于统一发布和管理 SPEC 的主库。实现阶段，再将 SPEC �
 
 关于重试、换号、等待和返回错误的条件，见[统一术语表](UBIQUITOUS_LANGUAGE.md#cpa-自恢复原则)。错误分类见[瞬时错误](UBIQUITOUS_LANGUAGE.md#瞬时错误)和[终态错误](UBIQUITOUS_LANGUAGE.md#终态错误)。
 
+**非流式长请求必修项**　排查超时或调整上游传输时，先回看 [#225](https://github.com/williamxhero/CPA/issues/225) 的[接入矩阵](docs/ops/issue225-matrix.md)和[验收与回退步骤](docs/ops/issue225-20261216.md)。保活和自恢复基线见 [#224](https://github.com/williamxhero/CPA/issues/224)、[分段耗时对照](docs/ops/chat-idle-20261216.md)和[长请求自恢复验收](docs/ops/issue224-20261216.md)。
+
 ## 子库
 
 | 子库 | GitHub 地址 | 一句话描述 |

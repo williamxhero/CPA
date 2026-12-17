@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "internal/pluginhost/buffered_chat_bridge_test.go": "../ops/tests/buffered_chat_bridge_test.go"
+  }
+}

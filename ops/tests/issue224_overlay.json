@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "internal/api/issue224_retry_test.go": "../ops/tests/issue224_retry_test.go"
+  }
+}

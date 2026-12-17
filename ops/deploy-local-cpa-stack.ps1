@@ -39,6 +39,7 @@ $startOrder = @('LocalCPA','CPAUsageKeeper','LocalCPAManagerPlus')
 $stopOrder = @('LocalCPAManagerPlus','CPAUsageKeeper','LocalCPA')
 $replaced = @()
 $serviceControlStarted = $false
+$streamingMigrated = $false
 $success = $false
 $rollback = 'not-required'
 New-Item -ItemType Directory -Force -Path $opsRoot | Out-Null
@@ -91,6 +92,21 @@ function Stop-CPAStack {
         Start-Sleep -Milliseconds 500
     } while ((Get-Date) -lt $deadline)
     throw ('CPA listeners remained after stop: ' + ($listening -join ', '))
+}
+function Wait-CPABinaryRelease([string]$Path) {
+    # A service can drop its listener while Windows still maps its executable.
+    # Probe without truncating it, before recording a replacement for rollback.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            $handle = [IO.File]::Open($Path, 'Open', 'ReadWrite', 'None')
+            $handle.Dispose()
+            return
+        } catch [IO.IOException] {
+            if (($_.Exception.HResult -band 65535) -notin 32, 33, 1224 -or $timer.Elapsed.TotalSeconds -ge 15) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
 }
 function Start-CPAStack {
     foreach ($name in $startOrder) { Invoke-Service $name start }
@@ -194,6 +210,12 @@ try {
     Write-Log "Backup created: $backupRoot"
     $serviceControlStarted = $true
     Stop-CPAStack
+    if ($OpenCodePlugin -and $QwenPlugin -and (Split-Path -Leaf (Split-Path -Parent $CoreBinary)) -eq 'local-deploy-output-issue225') {
+        . (Join-Path $PSScriptRoot 'lib\Issue225Migration.ps1')
+        $migration = Invoke-CPAStreamingMigration -Root $Root -Apply
+        $streamingMigrated = $migration -eq 'migrated'
+        Write-Log ('Streaming migration: ' + $migration)
+    }
     foreach ($panel in $panels) {
         $livePanelHash = (Get-FileHash -LiteralPath $panel.Live -Algorithm SHA256).Hash
         if ($panelSourceHash -ne $livePanelHash) {
@@ -217,6 +239,7 @@ try {
             Write-Log ('skipped ' + $pair.Key + ' (already current)')
             continue
         }
+        Wait-CPABinaryRelease $pair.Key
         $replaced += $pair.Key
         Copy-Item -LiteralPath $pair.Value -Destination $pair.Key -Force
         $deployedHash = (Get-FileHash -LiteralPath $pair.Key -Algorithm SHA256).Hash
@@ -274,6 +297,9 @@ try {
     try {
         if ($serviceControlStarted) {
             Stop-CPAStack
+            if ($streamingMigrated -and (Invoke-CPAStreamingMigration -Root $Root -Rollback -Apply) -ne 'restored') {
+                throw 'Streaming config changed after migration, manual rollback needed'
+            }
             if ($replaced.Count -gt 0) {
                 Restore-Binaries
                 $rollback = 'restored-from-backup'

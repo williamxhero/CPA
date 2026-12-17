@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "internal/pluginhost/issue224_integration_windows_test.go": "../ops/tests/issue224-integration_test.go"
+  }
+}
