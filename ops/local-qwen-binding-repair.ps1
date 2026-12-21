@@ -20,7 +20,7 @@ try {
     $catalogPath = Join-Path $stateDir 'catalog.json'
     $backupRoot = Join-Path $configDir '.catalog-repair-windows'
 
-    foreach ($name in @('LocalCPAManagerPlus', 'CPAUsageKeeper', 'LocalCPA')) {
+    foreach ($name in @('LocalCPAManagerPlus', 'LocalCPA')) {
         $svc = Get-Service -Name $name -ErrorAction Stop
         if ($svc.Status -ne 'Stopped') {
             Write-Log ("stopping " + $name)
@@ -59,7 +59,7 @@ try {
     if ($repair.ExitCode -ne 0) { throw ("catalog-seal-repair exit " + $repair.ExitCode) }
     Write-Log 'seal repair ok'
 
-    foreach ($name in @('LocalCPA', 'CPAUsageKeeper', 'LocalCPAManagerPlus')) {
+    foreach ($name in @('LocalCPA', 'LocalCPAManagerPlus')) {
         Write-Log ("starting " + $name)
         Start-Service -Name $name -ErrorAction Stop
         (Get-Service -Name $name).WaitForStatus('Running', '00:01:30')
@@ -84,7 +84,7 @@ try {
 }
 catch {
     Write-Log ('ERROR ' + $_.Exception.Message)
-    foreach ($name in @('LocalCPA', 'CPAUsageKeeper', 'LocalCPAManagerPlus')) {
+    foreach ($name in @('LocalCPA', 'LocalCPAManagerPlus')) {
         try {
             if ((Get-Service -Name $name -ErrorAction SilentlyContinue).Status -ne 'Running') {
                 Start-Service -Name $name -ErrorAction SilentlyContinue

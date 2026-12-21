@@ -44,7 +44,7 @@ $script:repairScript = Join-Path $repoRoot 'ops\catalog-seal-repair.ps1'
 $script:windowCalls = New-Object 'System.Collections.Generic.List[string]'
 $script:windowReport = New-Object 'System.Collections.Generic.List[string]'
 $script:windowReadiness = New-Object 'System.Collections.Generic.Queue[object]'
-$script:windowServiceStates = @{ LocalCPA = 'Running'; CPAUsageKeeper = 'Running'; LocalCPAManagerPlus = 'Running' }
+$script:windowServiceStates = @{ LocalCPA = 'Running'; LocalCPAManagerPlus = 'Running' }
 $script:windowGuardExit = 0
 $script:windowRepairExit = 0
 
@@ -77,7 +77,7 @@ function Start-CpaStackService {
 }
 
 function Wait-CpaStackListenerDrain {
-    param([int[]]$Ports = @(8317, 8318, 18317), [int]$TimeoutSeconds = 30)
+    param([int[]]$Ports = @(8317, 18317), [int]$TimeoutSeconds = 30)
     [void]$script:windowCalls.Add('drain')
     return [pscustomobject]@{ Drained = $true; Listening = @() }
 }
@@ -128,7 +128,7 @@ function Reset-WindowStubs {
     $script:windowCalls.Clear()
     $script:windowReport.Clear()
     $script:windowReadiness.Clear()
-    $script:windowServiceStates = @{ LocalCPA = 'Running'; CPAUsageKeeper = 'Running'; LocalCPAManagerPlus = 'Running' }
+    $script:windowServiceStates = @{ LocalCPA = 'Running'; LocalCPAManagerPlus = 'Running' }
     $script:windowGuardExit = 0
     $script:windowRepairExit = 0
 }
@@ -186,8 +186,8 @@ Describe 'repair-catalog-identity-window dry run' {
         (Get-ReportCount -Text $text -Label 'records to patch') | Should Be 3
         (Get-ReportCount -Text $text -Label 'records unchanged') | Should Be 1
         (Get-ReportCount -Text $text -Label 'unresolved (no owner, left untouched)') | Should Be 1
-        $text | Should Match 'service actions: stop LocalCPAManagerPlus, CPAUsageKeeper, LocalCPA'
-        $text | Should Match 'start LocalCPA, CPAUsageKeeper, LocalCPAManagerPlus'
+        $text | Should Match 'service actions: stop LocalCPAManagerPlus, LocalCPA'
+        $text | Should Match 'start LocalCPA, LocalCPAManagerPlus'
         $text | Should Match 'summary: mode=dry-run .*writes=0 stops=0'
     }
 
@@ -227,8 +227,8 @@ Describe 'repair-catalog-identity-window -Apply success' {
         $output = @(. $script:windowScript -ConfigPath $fx.ConfigPath -BackupRoot $script:windowBackupRoot -Apply)
 
         $output[-1] | Should Be 0
-        (Get-WindowCallList) | Should Be ('stop:LocalCPAManagerPlus,stop:CPAUsageKeeper,stop:LocalCPA,drain,' +
-            'repair,start:LocalCPA,start:CPAUsageKeeper,start:LocalCPAManagerPlus,readiness,guard')
+        (Get-WindowCallList) | Should Be ('stop:LocalCPAManagerPlus,stop:LocalCPA,drain,' +
+            'repair,start:LocalCPA,start:LocalCPAManagerPlus,readiness,guard')
 
         # the repair really changed the fixture state
         (Get-FixtureRecord -Fixture $fx -Id $fx.Ids.ProviderA).blocked | Should Be $false
@@ -396,7 +396,7 @@ Describe 'repair-catalog-identity-window preconditions' {
         $script:windowFixture = New-CatalogFixture -Root $script:windowRoot
         $script:windowBackupRoot = Join-Path $script:windowRoot 'windows'
         Reset-WindowStubs
-        $script:windowServiceStates = @{ LocalCPA = 'Running'; CPAUsageKeeper = 'Running' }
+        $script:windowServiceStates = @{ LocalCPA = 'Running' }
 
         $output = @(. $script:windowScript -ConfigPath $script:windowFixture.ConfigPath -BackupRoot $script:windowBackupRoot -Apply)
 

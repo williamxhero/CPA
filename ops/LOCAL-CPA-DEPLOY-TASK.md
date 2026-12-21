@@ -16,7 +16,7 @@ After registration, Codex can trigger and wait for a deployment without its own 
 & .\ops\invoke-local-cpa-core-deploy-task.ps1
 ```
 
-For a Core-only release, pin the reviewed binary and its SHA-256 rather than selecting the newest build. The binary must be a regular file at `CPA-Core-ex\local-deploy-output-*\cli-proxy-api.exe`. This path ignores unrelated staged Manager, panel, Keeper, and plugin artifacts.
+For a Core-only release, pin the reviewed binary and its SHA-256 rather than selecting the newest build. The binary must be a regular file at `CPA-Core-ex\local-deploy-output-*\cli-proxy-api.exe`. This path ignores unrelated staged Manager, panel, and plugin artifacts.
 
 ```powershell
 & .\ops\invoke-local-cpa-core-deploy-task.ps1 -CoreBinary $reviewedCore -ExpectedSHA256 $reviewedSHA256 -QueueOnly
@@ -26,7 +26,7 @@ The wrapper result is written to `ops\local-cpa-core-deploy-task-result.json`; m
 
 ## Full-stack mode
 
-Without a pinned Core request the runner still selects the newest `CPA-Core-ex\local-deploy-output-*\cli-proxy-api.exe`. When `local-deploy-artifacts\manager\` holds a freshly built `cpa-manager-plus.exe` or `management.html`, or `local-deploy-artifacts\keeper\` holds a newer `cpa-usage-keeper.exe`, the runner switches to full-stack mode and calls `deploy-local-cpa-stack.ps1` instead. That script stops Manager → Usage Keeper → Core, replaces only the artifacts whose hash differs (Core, Manager, live panel, Usage Keeper), then starts them in the reverse order and health-checks 8317 / 8318 / 18317. A failed health check restores every replaced binary from the backup.
+Without a pinned Core request the runner still selects the newest `CPA-Core-ex\local-deploy-output-*\cli-proxy-api.exe`. When `local-deploy-artifacts\manager\` holds a freshly built `cpa-manager-plus.exe` or `management.html`, the runner switches to full-stack mode and calls `deploy-local-cpa-stack.ps1` instead. That script stops Manager → Core, replaces only the artifacts whose hash differs (Core, Manager, live panel), then starts them in the reverse order and health-checks 8317 / 18317. A failed health check restores every replaced binary from the backup.
 
 The panel file matters: `runtime\CPA-Manager-Plus\config.json` sets `panelPath` to `panel\management.html`, so the panel served by the live service comes from that file and not from the copy embedded in the binary. Deploy both or the UI silently keeps the old bundle. To deploy the same build at both Manager and Core panel entry points, pass `-PanelSource <management.html> -SyncCorePanel` to `deploy-local-cpa-stack.ps1`. It updates both panel files with rollback and compares both served HTTP bodies against the artifact hash. Receipts land in `ops\local-stack-redeploy\deploy-result.json` with backups under `ops\local-stack-redeploy\backup-<timestamp>\`.
 
@@ -44,20 +44,8 @@ Copy-Item apps\web\dist\index.html D:\WILL\AGENT\CPA\local-deploy-artifacts\mana
 & D:\WILL\AGENT\CPA\ops\invoke-local-cpa-core-deploy-task.ps1
 ```
 
-Rebuild steps for a Usage Keeper change:
-
-```powershell
-cd D:\WILL\AGENT\CPA\CPA-Usage-Keeper-ex
-npm --prefix web run build
-$env:CGO_ENABLED = '1'
-go build -trimpath -ldflags '-s -w' -o D:\WILL\AGENT\CPA\local-deploy-artifacts\keeper\cpa-usage-keeper.exe ./cmd/server/main.go
-& D:\WILL\AGENT\CPA\ops\invoke-local-cpa-core-deploy-task.ps1
-```
-
-The live Keeper binary is `runtime\CPA-Usage-Keeper\cpa-usage-keeper.exe`; `CPAUsageKeeperService.exe` is only the service wrapper and must not be replaced. Vite clears `web\dist`, so restore the tracked `web\dist\.gitkeep` after a build.
-
 ## Versions
 
-Every child repository derives its version from `VERSION` at its root: forks of a source project use `{source}+{own}` (Core `8.0.76+1.0.0`, Manager `1.14.10+1.0.0`, OpenCode plugin `0.2.2+1.0.0`, Usage Keeper `2.1.1+1.0.0`), while self-owned repositories use the plain own version (Aliyun Quota `0.1.1`, Qwen `0.1.1`). The generated Go constant is compiled into ordinary builds, so no `-X ...Version` flag belongs in local build commands.
+Every child repository derives its version from `VERSION` at its root: forks of a source project use `{source}+{own}` (Core `8.0.76+1.0.0`, Manager `1.14.10+1.0.0`, OpenCode plugin `0.2.2+1.0.0`), while self-owned repositories use the plain own version (Aliyun Quota `0.1.1`, Qwen `0.1.1`). The generated Go constant is compiled into ordinary builds, so no `-X ...Version` flag belongs in local build commands.
 
 Run `ops\update-versions.ps1 -BumpChanged` before committing a change and `ops\update-versions.ps1 -Check` before reporting completion; after merging a source repository a plain `ops\update-versions.ps1` refreshes the source part. Rebuild and deploy only when a shipped artifact changed, so the running services report the version that was actually delivered.

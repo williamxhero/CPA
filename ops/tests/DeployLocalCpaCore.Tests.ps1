@@ -12,9 +12,8 @@ Describe 'Local Core deployment rollback (offline)' {
         $live = Join-Path $core 'app\cli-proxy-api.exe'
         $source = Join-Path $TestDrive 'candidate.exe'
         $serviceDir = Join-Path $root 'ops\cpa-windows-services\runtime'
-        $keeperDir = Join-Path $root 'runtime\CPA-Usage-Keeper'
         $trace = Join-Path $TestDrive 'service-order.txt'
-        foreach ($dir in @((Split-Path -Parent $live), $serviceDir, $keeperDir)) {
+        foreach ($dir in @((Split-Path -Parent $live), $serviceDir)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
         [IO.File]::WriteAllText($live, 'previous')
@@ -56,7 +55,7 @@ class ServiceStub {
             $process.WaitForExit()
             if ($process.ExitCode -ne 0) { throw "Fixture compiler failed: $($stdout.Result) $($stderr.Result)" }
         } finally { $process.Dispose() }
-        foreach ($stub in @("$serviceDir\LocalCPA.exe", "$serviceDir\LocalCPAManagerPlus.exe", "$keeperDir\CPAUsageKeeperService.exe", $netstatStub)) {
+        foreach ($stub in @("$serviceDir\LocalCPA.exe", "$serviceDir\LocalCPAManagerPlus.exe", $netstatStub)) {
             Copy-Item -LiteralPath $stubExe -Destination $stub
         }
 
@@ -103,21 +102,16 @@ class ServiceStub {
         (Get-FileHash -LiteralPath (Join-Path $result.Backup 'cli-proxy-api.exe') -Algorithm SHA256).Hash | Should Be $oldHash
         ([IO.File]::ReadAllLines($trace) -join "`n") | Should Be (@(
             'LocalCPAManagerPlus stop previous'
-            'CPAUsageKeeperService stop previous'
             'LocalCPA stop previous'
             'LocalCPA start replacement'
-            'CPAUsageKeeperService start replacement'
             'LocalCPAManagerPlus start replacement'
             'probe http://127.0.0.1:8317/management.html replacement'
             'LocalCPAManagerPlus stop replacement'
-            'CPAUsageKeeperService stop replacement'
             'LocalCPA stop replacement'
             'LocalCPA start previous'
-            'CPAUsageKeeperService start previous'
             'LocalCPAManagerPlus start previous'
             'probe http://127.0.0.1:8317/management.html previous'
             'probe http://127.0.0.1:18317/health previous'
-            'probe http://127.0.0.1:8318/readyz previous'
         ) -join "`n")
     }
 }

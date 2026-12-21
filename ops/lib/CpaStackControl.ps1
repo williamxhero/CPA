@@ -10,13 +10,10 @@
     exactly, because a maintenance window that stops the stack must bring it
     back into the same shape the deploy tool expects:
 
-        stop  LocalCPAManagerPlus -> CPAUsageKeeper -> LocalCPA
-        start LocalCPA -> CPAUsageKeeper -> LocalCPAManagerPlus
+        stop  LocalCPAManagerPlus -> LocalCPA
+        start LocalCPA -> LocalCPAManagerPlus
 
-    Keeper has to be up before Manager: an incomplete restart that leaves it
-    stopped makes OpenCode / common quota refresh surface as
-    common_refresh_unavailable in the panel. After a stop the listeners on
-    8317, 8318 and 18317 must be gone before anything touches the catalog,
+    After a stop the listeners on 8317 and 18317 must be gone before anything touches the catalog,
     because SCM reports a service stopped before its process has released the
     socket. After a start the same endpoints must answer.
 
@@ -36,7 +33,7 @@ if (-not (Get-Command -Name 'Get-CpaStackServiceNames' -ErrorAction SilentlyCont
         [CmdletBinding()]
         param()
 
-        return @('LocalCPA', 'CPAUsageKeeper', 'LocalCPAManagerPlus')
+        return @('LocalCPA', 'LocalCPAManagerPlus')
     }
 }
 
@@ -46,7 +43,7 @@ if (-not (Get-Command -Name 'Get-CpaStackServiceOrder' -ErrorAction SilentlyCont
         .SYNOPSIS
             Service names in the order they must be started or stopped.
         .DESCRIPTION
-            Start order is Core, Keeper, Manager; stop order is the reverse.
+            Start order is Core, Manager; stop order is the reverse.
         #>
         [CmdletBinding()]
         param([ValidateSet('start', 'stop')][string]$Action = 'start')
@@ -72,7 +69,7 @@ if (-not (Get-Command -Name 'Get-CpaStackListenerPorts' -ErrorAction SilentlyCon
             socket counts as a live listener.
         #>
         [CmdletBinding()]
-        param([int[]]$Ports = @(8317, 8318, 18317))
+        param([int[]]$Ports = @(8317, 18317))
 
         $found = @()
         foreach ($line in @(netstat.exe -ano -p tcp)) {
@@ -180,7 +177,7 @@ if (-not (Get-Command -Name 'Wait-CpaStackListenerDrain' -ErrorAction SilentlyCo
         #>
         [CmdletBinding()]
         param(
-            [int[]]$Ports = @(8317, 8318, 18317),
+            [int[]]$Ports = @(8317, 18317),
             [int]$TimeoutSeconds = 30
         )
 
@@ -205,16 +202,13 @@ if (-not (Get-Command -Name 'Get-CpaStackReadinessChecks' -ErrorAction SilentlyC
             The readiness endpoints of the local CPA stack, with the service that
             owns each one.
         .DESCRIPTION
-            Core serves the panel on 8317, Keeper its readyz probe on 8318 and
-            Manager its health probe on 18317. The Keeper probe is /readyz and
-            the Manager probe is /health; they are not interchangeable.
+            Core serves the panel on 8317 and Manager its health probe on 18317.
         #>
         [CmdletBinding()]
         param()
 
         return @(
             [pscustomobject]@{ Name = 'LocalCPA'; Url = 'http://127.0.0.1:8317/management.html' },
-            [pscustomobject]@{ Name = 'CPAUsageKeeper'; Url = 'http://127.0.0.1:8318/readyz' },
             [pscustomobject]@{ Name = 'LocalCPAManagerPlus'; Url = 'http://127.0.0.1:18317/health' }
         )
     }

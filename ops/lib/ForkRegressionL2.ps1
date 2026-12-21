@@ -151,22 +151,12 @@ function Get-L2JobsForRepository {
                 [void]$jobs.Add((New-L2Job -Id 'qwen-go' -Repository $name -Name 'check-go.py test' -WorkingDirectory $RepoPath -File 'python' -ArgumentList @('scripts/check-go.py', '--core-source', $core, '--mode', 'test')))
             }
         }
-        '^CPA-Usage-Keeper-ex$' {
-            [void]$jobs.Add((New-L2Job -Id 'keeper-go' -Repository $name -Name 'go test ./...' -WorkingDirectory $RepoPath -File 'go' -ArgumentList @('test', './...') -Environment @{ CGO_ENABLED = '1' }))
-            $web = Join-Path $RepoPath 'web'
-            [void]$jobs.Add((New-L2Job -Id 'keeper-web-test' -Repository $name -Name 'vitest run' -WorkingDirectory $web -File 'npm' -ArgumentList @('run', 'test')))
-            [void]$jobs.Add((New-L2Job -Id 'keeper-lint' -Repository $name -Name 'eslint' -WorkingDirectory $web -File 'npm' -ArgumentList @('run', 'lint')))
-            [void]$jobs.Add((New-L2Job -Id 'keeper-typecheck' -Repository $name -Name 'tsc --noEmit' -WorkingDirectory $web -File 'npm' -ArgumentList @('run', 'typecheck')))
-            [void]$jobs.Add((New-L2Job -Id 'keeper-build' -Repository $name -Name 'vite build' -WorkingDirectory $web -File 'npm' -ArgumentList @('run', 'build')))
-            [void]$jobs.Add((New-L2Job -Id 'keeper-playwright' -Repository $name -Name 'playwright e2e' -WorkingDirectory $web -File 'npm' -ArgumentList @('run', 'test:e2e') -SkipReason 'Playwright/e2e excluded from default L2; record as SKIP'))
-        }
         default {
             $hubTests = Join-Path $RepoPath 'ops\tests\run-tests.ps1'
             if (Test-Path -LiteralPath $hubTests -PathType Leaf) {
                 $envMap = @{}
                 foreach ($candidate in @(
-                        (Join-Path $HubPath 'CPA-Manager-Plus-ex\node_modules\typescript\lib\typescript.js'),
-                        (Join-Path $HubPath 'CPA-Usage-Keeper-ex\web\node_modules\typescript\lib\typescript.js')
+                        (Join-Path $HubPath 'CPA-Manager-Plus-ex\node_modules\typescript\lib\typescript.js')
                     )) {
                     if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                         $envMap['CPA_L1_TYPESCRIPT'] = $candidate

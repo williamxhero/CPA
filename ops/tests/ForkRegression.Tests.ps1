@@ -37,13 +37,4 @@ Describe 'run-fork-regression.ps1' {
         }
     }
 
-    It 'records Playwright as SKIP not PASS' {
-        . $script:l2Lib
-        $jobs = Get-L2JobsForRepository -RepoPath (Join-Path $repoRoot 'CPA-Usage-Keeper-ex') -HubPath $repoRoot
-        if ($jobs -isnot [System.Array]) { $jobs = @($jobs) }
-        $e2e = @($jobs | Where-Object { $_.id -eq 'keeper-playwright' })
-        if ($e2e.Count -ne 1 -or -not $e2e[0].skipReason) {
-            throw 'keeper-playwright must be declared with skipReason'
-        }
-    }
 }

@@ -2,7 +2,6 @@
 param(
     [Parameter(Mandatory=$true)][string]$CoreBinary,
     [Parameter(Mandatory=$true)][string]$ManagerBinary,
-    [string]$KeeperBinary = '',
     [string]$PanelSource = '',
     [string]$OpenCodePlugin = '',
     [string]$QwenPlugin = '',
@@ -20,7 +19,6 @@ $liveManager = Join-Path $managerRoot 'app\cpa-manager-plus.exe'
 # embedded copy inside the Manager binary is then ignored.
 $livePanel = Join-Path $managerRoot 'panel\management.html'
 $liveCorePanel = Join-Path $coreRoot 'static\management.html'
-$liveKeeper = Join-Path $Root 'runtime\CPA-Usage-Keeper\cpa-usage-keeper.exe'
 $liveOpenCode = Join-Path $coreRoot 'plugins\windows\amd64\cpa-credential-opencode.dll'
 $liveQwen = Join-Path $coreRoot 'plugins\windows\amd64\cpa-credential-qwen.dll'
 $serviceRoot = Join-Path $Root 'ops\cpa-windows-services\runtime'
@@ -29,14 +27,10 @@ $logPath = Join-Path $opsRoot 'deploy.log'
 $resultPath = Join-Path $opsRoot 'deploy-result.json'
 $services = [ordered]@{
     LocalCPA = Join-Path $serviceRoot 'LocalCPA.exe'
-    CPAUsageKeeper = Join-Path $Root 'runtime\CPA-Usage-Keeper\CPAUsageKeeperService.exe'
     LocalCPAManagerPlus = Join-Path $serviceRoot 'LocalCPAManagerPlus.exe'
 }
-# Usage Keeper must come up with Core before Manager: incomplete restarts that
-# leave it stopped make OpenCode/common quota refresh surface as
-# common_refresh_unavailable in the panel.
-$startOrder = @('LocalCPA','CPAUsageKeeper','LocalCPAManagerPlus')
-$stopOrder = @('LocalCPAManagerPlus','CPAUsageKeeper','LocalCPA')
+$startOrder = @('LocalCPA','LocalCPAManagerPlus')
+$stopOrder = @('LocalCPAManagerPlus','LocalCPA')
 $replaced = @()
 $serviceControlStarted = $false
 $streamingMigrated = $false
@@ -66,7 +60,7 @@ function Get-CPAListenerPorts {
     # SCM reports a service stopped before its process has released the socket,
     # and the TCP CIM provider can hand back rows whose State has no name. Read
     # netstat's LISTENING rows instead: only a bound loopback socket counts.
-    $monitored = @(8317, 8318, 18317)
+    $monitored = @(8317, 18317)
     $found = @()
     foreach ($line in @(netstat.exe -ano -p tcp)) {
         if ($line -notmatch 'LISTENING') { continue }
@@ -112,8 +106,7 @@ function Start-CPAStack {
     foreach ($name in $startOrder) { Invoke-Service $name start }
     $checks = @(
         @{ Name='LocalCPA'; Url='http://127.0.0.1:8317/management.html' },
-        @{ Name='LocalCPAManagerPlus'; Url='http://127.0.0.1:18317/health' },
-        @{ Name='CPAUsageKeeper'; Url='http://127.0.0.1:8318/readyz' }
+        @{ Name='LocalCPAManagerPlus'; Url='http://127.0.0.1:18317/health' }
     )
     foreach ($check in $checks) {
         $ready = $false
@@ -134,7 +127,6 @@ function Restore-Binaries {
             @{ Live = $liveCore; Backup = (Join-Path $backupRoot 'cli-proxy-api.exe') },
             @{ Live = $liveManager; Backup = (Join-Path $backupRoot 'cpa-manager-plus.exe') },
             @{ Live = $livePanel; Backup = (Join-Path $backupRoot 'management.html') },
-            @{ Live = $liveKeeper; Backup = (Join-Path $backupRoot 'cpa-usage-keeper.exe') },
             @{ Live = $liveOpenCode; Backup = (Join-Path $backupRoot 'cpa-credential-opencode.dll') },
             @{ Live = $liveQwen; Backup = (Join-Path $backupRoot 'cpa-credential-qwen.dll') },
             @{ Live = $liveCorePanel; Backup = (Join-Path $backupRoot 'core-management.html') }
@@ -164,9 +156,6 @@ try {
         $liveCore = [IO.Path]::GetFullPath($CoreBinary)
         $liveManager = [IO.Path]::GetFullPath($ManagerBinary)
     }
-    if ($KeeperBinary) {
-        $sources[$liveKeeper] = [IO.Path]::GetFullPath($KeeperBinary)
-    }
     if ($OpenCodePlugin) {
         $sources[$liveOpenCode] = [IO.Path]::GetFullPath($OpenCodePlugin)
     }
@@ -194,9 +183,6 @@ try {
     }
     Copy-Item -LiteralPath $liveCore -Destination (Join-Path $backupRoot 'cli-proxy-api.exe') -Force
     Copy-Item -LiteralPath $liveManager -Destination (Join-Path $backupRoot 'cpa-manager-plus.exe') -Force
-    if (Test-Path -LiteralPath $liveKeeper) {
-        Copy-Item -LiteralPath $liveKeeper -Destination (Join-Path $backupRoot 'cpa-usage-keeper.exe') -Force
-    }
     if ($OpenCodePlugin) {
         $pluginBackup = Join-Path $backupRoot 'cpa-credential-opencode.dll'
         Copy-Item -LiteralPath $liveOpenCode -Destination $pluginBackup -Force
@@ -282,7 +268,6 @@ try {
         Success = $true
         Core = [pscustomobject]@{ Source = $sources[$liveCore]; Live = $liveCore; Hash = $hashes[$liveCore] }
         Manager = [pscustomobject]@{ Source = $sources[$liveManager]; Live = $liveManager; Hash = $hashes[$liveManager] }
-        Keeper = if ($KeeperBinary) { [pscustomobject]@{ Source = $sources[$liveKeeper]; Live = $liveKeeper; Hash = $hashes[$liveKeeper] } } else { $null }
         OpenCode = if ($OpenCodePlugin) { [pscustomobject]@{ Source = $sources[$liveOpenCode]; Live = $liveOpenCode; Hash = $hashes[$liveOpenCode] } } else { $null }
         Qwen = if ($QwenPlugin) { [pscustomobject]@{ Source = $sources[$liveQwen]; Live = $liveQwen; Hash = $hashes[$liveQwen] } } else { $null }
         Panel = if ($PanelSource) { [pscustomobject]@{ Source = $panelFull; Live = $livePanel; Hash = $panelSourceHash } } else { $null }

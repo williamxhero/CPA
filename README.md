@@ -16,7 +16,6 @@ CPA 是用于统一发布和管理 SPEC 的主库。实现阶段，再将 SPEC �
 | CPA-Manager-Plus-ex | [williamxhero/CPA-Manager-Plus-ex](https://github.com/williamxhero/CPA-Manager-Plus-ex) | 提供 CPA/CLIProxyAPI 管理面板，以及请求、用量、成本、额度、失败和账户健康度观测。 |
 | CPA-OpenCode-ex | [williamxhero/CPA-OpenCode-ex](https://github.com/williamxhero/CPA-OpenCode-ex) | 提供 OpenCode Go 计划模型的 CLIProxyAPI 插件，统一支持多种请求协议。 |
 | CPA-Qwen | [williamxhero/CPA-Qwen](https://github.com/williamxhero/CPA-Qwen) | 维护 Qwen 推理凭证插件、百炼额度 CLI 和阿里云 BSS 只读余额插件；构建不再依赖旧额度仓库。 |
-| CPA-Usage-Keeper-ex | [williamxhero/CPA-Usage-Keeper-ex](https://github.com/williamxhero/CPA-Usage-Keeper-ex) | 独立的 CPA 用量追踪服务，使用 SQLite 保存历史并提供内置仪表板。 |
 
 新的 SPEC 统一提交到本库的 GitHub Issues；实现时再关联到具体子库。
 
