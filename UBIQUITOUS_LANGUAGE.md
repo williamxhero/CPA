@@ -114,7 +114,7 @@ Codex SSE 的 `oauth.providers.codex.stream-bootstrap-timeout`（`0` 表示不�
 
 | 失败信号 | 处理 |
 | --- | --- |
-| 首包前 EOF、连接重置、TLS 握手暂时失败、空流或配置的 Codex SSE 首业务输出超时 | 检查客户端仍在等待且请求可安全重放，再试当前凭证 |
+| 首包前 EOF、连接重置（含收到响应头前的 HTTP/2 对端流重置 `PROTOCOL_ERROR; received from peer`）、TLS 握手暂时失败、空流或配置的 Codex SSE 首业务输出超时 | 检查客户端仍在等待且请求可安全重放，再试当前凭证 |
 | 上游 `408`、`500`、`502`、`503`、`504`、`520`–`526`，或网关临时空响应 `404` | 排除明确的请求拒绝、模型拒绝和耗尽证据后，按瞬时故障处理 |
 | 普通 `429`、`server_is_overloaded`、`at capacity` | 遵守等待与换号规则。普通限流本身不触发额度暂停 |
 
