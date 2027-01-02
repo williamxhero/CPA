@@ -112,6 +112,12 @@ Codex SSE 的 `oauth.providers.codex.stream-bootstrap-timeout`（`0` 表示不�
 
 **适用范围。** 统一调度的持续等待机制适用于命中 `routing.provider-scheduling.mode: enforce` 范围的 `/v1/chat/completions` 和 `/v1/responses` HTTP SSE 请求。其他入口及 WebSocket 的等待行为要按对应执行路径核实。线上排查以运行版本、有效配置和请求记录为准。
 
+### Implicit output limits
+
+An output limit on one route does not establish a hard blocker for the request. Before delivering a buffered result, check for an explicit length stop across models and providers. If the caller omitted the output cap and replay is safe, increase the cap within the route's known output capacity and the same-credential retry budget. Count every send. When a route cannot grow, try the remaining eligible routes, including configured model alternatives that preserve the caller's model contract. Never penalize credentials for a length stop.
+
+Preserve explicit caller caps, cancellation, deadlines, and replay safety. Do not restart a generation after output has been delivered or when side effects could repeat. If all eligible options are exhausted, preserve the best partial response and its original stop reason. See [CPA #242](https://github.com/williamxhero/CPA/issues/242).
+
 ## 瞬时错误
 
 **瞬时错误是上游或传输中的临时故障。原请求无需修改，稍后重试或切换合格路线就有机会成功。** 这类失败占用本轮同凭证重试次数，并可触发下一轮扫描。
